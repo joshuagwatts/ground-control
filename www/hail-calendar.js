@@ -23,15 +23,22 @@ export function centralStormDay(raw) {
   const d = new Date(s);
   if (Number.isNaN(d.getTime())) return parseStormDay(s);
   try {
-    return new Intl.DateTimeFormat("en-CA", {
+    // Build YYYY-MM-DD from named parts — never trust a locale's string order:
+    // Safari's en-CA format() can return MM/DD/YYYY, which parseStormDay drops,
+    // silently wiping every SWDI storm date on iPhone.
+    const parts = new Intl.DateTimeFormat("en-US", {
       timeZone: "America/Chicago",
       year: "numeric",
       month: "2-digit",
       day: "2-digit",
-    }).format(d);
+    }).formatToParts(d);
+    const get = (t) => parts.find((p) => p.type === t)?.value || "";
+    const iso = `${get("year")}-${get("month")}-${get("day")}`;
+    if (/^\d{4}-\d{2}-\d{2}$/.test(iso)) return iso;
   } catch {
-    return parseStormDay(s);
+    /* fall through */
   }
+  return parseStormDay(s);
 }
 
 export const HAIL_EXTREME_IN = 2;
