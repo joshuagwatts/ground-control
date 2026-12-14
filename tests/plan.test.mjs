@@ -1,7 +1,10 @@
 import {
   snapFt, formatFtIn, parseLengthInput,
-  shapeArea, shapePerimeter, shapeEdges, totalArea, totalPerimeter,
+  shapeArea, shapePerimeter, shapeEdges, shapePoints, totalArea, totalPerimeter,
   rescaleShapeEdge, polygonArea, polygonPerimeter,
+  rectToPolygon, normalizeShape, normalizePlan, signedPolygonArea,
+  edgeOutwardNormal, extrudeEdge, sliceEdge, sliceEdgeAtPoint, projectPointOnEdge,
+  bevelCorner, effectiveBevelDistance, deleteVertex,
   degToPitchX, pitchXToDeg, slopeFactor, roundPitchHalf, classifyPitch,
   pitchReadout, pitchedEstimate, tiltFromOrientation, buildPlanSummary,
 } from "../www/plan.js";
@@ -81,5 +84,74 @@ assert(summary.includes("Test Job") && summary.includes("1 Main St"), "summary h
 assert(summary.includes("125.0 sq ft"), "summary area");
 assert(summary.includes("6/12"), "summary pitch");
 assert(summary.includes("squares"), "summary squares");
+
+// --- v2 CAD ops ---------------------------------------------------------------
+// rect -> polygon conversion preserves id/name/area
+const rp = rectToPolygon(rect);
+assert(rp.type === "polygon" && rp.id === "r1" && rp.name === "Living" && rp.points.length === 4, "rect->poly conversion");
+assert(near(shapeArea(rp), 125), "rect->poly area preserved");
+assert(rect.type === "rect", "rect->poly does not mutate original");
+
+// outward normal: top edge of the square points up (-y), right edge points +x,
+// and the same holds for the opposite winding.
+assert(near(edgeOutwardNormal(square.points, 0).y, -1), "normal top edge outward");
+assert(near(edgeOutwardNormal(square.points, 1).x, 1), "normal right edge outward");
+const squareRev = { ...square, points: [...square.points].reverse() };
+assert(signedPolygonArea(squareRev.points) < 0, "reversed winding negative");
+assert(near(Math.abs(edgeOutwardNormal(squareRev.points, 1).x), 1) || near(Math.abs(edgeOutwardNormal(squareRev.points, 1).y), 1), "reversed winding normal is a unit axis");
+
+// extrude outward: 10-ft top edge x 3 ft -> +30 sq ft, +2 vertices, simple outline
+const ex = extrudeEdge(square, 0, 3);
+assert(ex.points.length === 6, `extrude +2 vertices -> ${ex.points.length}`);
+assert(near(shapeArea(ex), 130), `extrude area 100+30 -> ${shapeArea(ex)}`);
+assert(ex.points.some((p) => near(p.y, -3)), "extruded copy sits 3 ft outside");
+// extruding a rect auto-converts it
+const exRect = extrudeEdge(rect, 2, 2);
+assert(exRect.type === "polygon" && exRect.points.length === 6 && near(shapeArea(exRect), 125 + 12.5 * 2), "extrude rect converts + grows");
+// inward extrusion (notch): negative distance reduces area by length x |d|
+const notch = extrudeEdge(square, 0, -2);
+assert(near(shapeArea(notch), 80), `notch area ${shapeArea(notch)}`);
+// zero distance is a no-op in area/vertices
+assert(extrudeEdge(square, 0, 0).points.length === 4, "extrude 0 no-op");
+
+// slice: insert vertex 4 ft along the 10-ft top edge -> edges 4 + 6, sum = original
+const sl = sliceEdge(square, 0, 4);
+assert(sl.points.length === 5, "slice +1 vertex");
+const slEdges = shapeEdges(sl);
+assert(near(slEdges[0].length, 4) && near(slEdges[1].length, 6), `slice split ${slEdges[0].length}+${slEdges[1].length}`);
+assert(near(slEdges[0].length + slEdges[1].length, 10), "slice lengths sum to original");
+assert(near(shapeArea(sl), 100), "slice keeps area");
+// slice at a tapped point projects onto the edge
+const slp = sliceEdgeAtPoint(square, 1, { x: 14, y: 3 });
+assert(slp.points.some((p) => near(p.x, 10) && near(p.y, 3)), "slice-at-point projects onto edge");
+// slice clamps inside the edge
+const slc = sliceEdge(square, 0, 99);
+assert(shapeEdges(slc)[0].length < 10 && shapeEdges(slc)[0].length > 9, "slice clamps inside edge");
+
+// bevel: 90-degree corner, d=2 -> +1 vertex, chamfer edge = 2*sqrt(2)
+const bv = bevelCorner(square, 0, 2);
+assert(bv.points.length === 5, `bevel +1 vertex -> ${bv.points.length}`);
+const chamfer = shapeEdges(bv).find((e) => near(e.length, 2 * Math.SQRT2, 1e-6));
+assert(chamfer, "bevel chamfer length d*sqrt(2) for 90 deg corner");
+assert(near(shapeArea(bv), 100 - 2), "bevel cuts the corner triangle (d^2/2)");
+// bevel clamping: asking 99 ft on a 10-ft square clamps to 5 (half the edge)
+assert(near(effectiveBevelDistance(square.points, 0, 99), 5), "bevel effective distance clamps");
+const bvBig = bevelCorner(square, 0, 99);
+assert(bvBig.points.every((p) => p.x >= 0 && p.x <= 10 && p.y >= 0 && p.y <= 10), "clamped bevel stays on the shape");
+
+// delete vertex: square -> triangle works; triangle refuses
+const del = deleteVertex(square, 0);
+assert(del.points.length === 3, "delete vertex square->triangle");
+const triShape = { id: "t", type: "polygon", name: "T", points: tri };
+assert(deleteVertex(triShape, 0).points.length === 3, "delete vertex refuses below 3");
+
+// v1-format saved plan still loads: JSON round-trip through normalizePlan
+const v1raw = JSON.stringify({ id: "old1", name: "V1 Job", address: "9 Oak", shapes: [rect, square], pitches: [{ label: "Main roof", deg: 20 }] });
+const v1 = normalizePlan(JSON.parse(v1raw));
+assert(v1 && v1.shapes.length === 2 && v1.shapes[0].type === "rect", "v1 plan normalizes, rect stays rect");
+assert(near(totalArea(v1.shapes), 225), "v1 plan area preserved");
+assert(normalizeShape({ type: "polygon", points: [{ x: 0, y: 0 }] }) === null, "degenerate shape rejected");
+const proj = projectPointOnEdge({ x: 0, y: 0 }, { x: 10, y: 0 }, { x: 4, y: 7 });
+assert(near(proj.distFromA, 4) && near(proj.dist, 7), "projection helper");
 
 console.log("plan.test.mjs ok");

@@ -156,6 +156,200 @@ export function rescaleShapeEdge(shape, edgeIndex, newLen) {
   return { ...shape, points: pts };
 }
 
+// --- CAD-style polygon editing (v2) -----------------------------------------
+// Pure geometry for extrude / slice / bevel. All of these return NEW shapes
+// and auto-convert rects to editable polygons (rectToPolygon).
+
+/** Rect -> equivalent 4-point polygon (id/name preserved). Polygons pass through (copied). */
+export function rectToPolygon(shape) {
+  if (!shape) return shape;
+  if (shape.type !== "rect") {
+    return { ...shape, type: "polygon", points: shapePoints(shape).map((p) => ({ ...p })) };
+  }
+  return { id: shape.id, type: "polygon", name: shape.name, points: rectPoints(shape) };
+}
+
+/** Ensure any shape (incl. one stored by v1) is a valid rect or polygon. */
+export function normalizeShape(s) {
+  if (!s || typeof s !== "object") return null;
+  if (s.type === "rect") {
+    const out = { id: s.id || "", type: "rect", name: s.name || "", x: Number(s.x) || 0, y: Number(s.y) || 0, w: Number(s.w) || 0, h: Number(s.h) || 0 };
+    return out;
+  }
+  const pts = (Array.isArray(s.points) ? s.points : [])
+    .filter((p) => p && Number.isFinite(Number(p.x)) && Number.isFinite(Number(p.y)))
+    .map((p) => ({ x: Number(p.x), y: Number(p.y) }));
+  if (pts.length < 3) return null;
+  return { id: s.id || "", type: "polygon", name: s.name || "", points: pts };
+}
+
+/** Validate/normalize a whole plan (v1 saves load unchanged in meaning). */
+export function normalizePlan(plan) {
+  if (!plan || typeof plan !== "object") return null;
+  return {
+    ...plan,
+    name: plan.name || "Untitled plan",
+    address: plan.address || "",
+    shapes: (Array.isArray(plan.shapes) ? plan.shapes : []).map(normalizeShape).filter(Boolean),
+    pitches: Array.isArray(plan.pitches) ? plan.pitches : [],
+  };
+}
+
+/** Signed shoelace area: sign encodes winding. */
+export function signedPolygonArea(points) {
+  const pts = points || [];
+  let sum = 0;
+  for (let i = 0; i < pts.length; i++) {
+    const a = pts[i]; const b = pts[(i + 1) % pts.length];
+    sum += a.x * b.y - b.x * a.y;
+  }
+  return sum / 2;
+}
+
+export function polygonCentroid(points) {
+  const pts = points || [];
+  if (!pts.length) return { x: 0, y: 0 };
+  return { x: pts.reduce((n, p) => n + p.x, 0) / pts.length, y: pts.reduce((n, p) => n + p.y, 0) / pts.length };
+}
+
+/**
+ * Outward unit normal of edge `edgeIndex`. Derived from the signed area
+ * (winding): for positive winding the outward side is the right of the edge
+ * direction, for negative winding it is the left. This is a LOCAL test, so
+ * it points away from the interior even on concave edges, where a
+ * centroid-based test can lie.
+ */
+export function edgeOutwardNormal(points, edgeIndex) {
+  const pts = points || [];
+  if (pts.length < 2) return { x: 0, y: 0 };
+  const i = ((edgeIndex % pts.length) + pts.length) % pts.length;
+  const a = pts[i]; const b = pts[(i + 1) % pts.length];
+  const dx = b.x - a.x; const dy = b.y - a.y;
+  const len = Math.hypot(dx, dy);
+  if (len < 1e-9) return { x: 0, y: 0 };
+  const winding = signedPolygonArea(pts) >= 0 ? 1 : -1;
+  // right normal of (dx,dy) is (dy,-dx); flip when winding is negative.
+  return { x: (winding * dy) / len, y: (-winding * dx) / len };
+}
+
+/**
+ * Extrude edge `edgeIndex` by `distance` ft along its outward normal
+ * (negative distance extrudes inward, cutting a notch). The original edge's
+ * endpoints stay; a translated copy of the edge is inserted between them,
+ * adding exactly 2 vertices. Outline order: ... a, a+extruded, b+extruded,
+ * b ... which keeps a simple outline for an outward bump-out, and for an
+ * inward notch as long as |distance| stays within the neighbouring walls.
+ * Area changes by edgeLength x distance (signed).
+ */
+export function extrudeEdge(shape, edgeIndex, distance) {
+  const poly = rectToPolygon(shape);
+  if (!poly || !poly.points || poly.points.length < 3) return poly;
+  const d = Number(distance) || 0;
+  if (!d) return poly;
+  const pts = poly.points;
+  const i = ((edgeIndex % pts.length) + pts.length) % pts.length;
+  const a = pts[i]; const b = pts[(i + 1) % pts.length];
+  const n = edgeOutwardNormal(pts, i);
+  const a2 = { x: a.x + n.x * d, y: a.y + n.y * d };
+  const b2 = { x: b.x + n.x * d, y: b.y + n.y * d };
+  const out = pts.map((p) => ({ ...p }));
+  out.splice(i + 1, 0, a2, b2);
+  return { ...poly, points: out };
+}
+
+/** Project point p onto edge a->b. Returns { point, distFromA, t, dist }. */
+export function projectPointOnEdge(a, b, p) {
+  const dx = b.x - a.x; const dy = b.y - a.y;
+  const len2 = dx * dx + dy * dy;
+  if (len2 < 1e-12) return { point: { ...a }, distFromA: 0, t: 0, dist: Math.hypot(p.x - a.x, p.y - a.y) };
+  const len = Math.sqrt(len2);
+  let t = ((p.x - a.x) * dx + (p.y - a.y) * dy) / len2;
+  t = Math.min(1, Math.max(0, t));
+  const point = { x: a.x + dx * t, y: a.y + dy * t };
+  return { point, distFromA: t * len, t, dist: Math.hypot(p.x - point.x, p.y - point.y) };
+}
+
+/**
+ * Slice edge `edgeIndex`: insert a new vertex `distanceFromStart` ft from
+ * the edge's first endpoint, splitting it into two edges whose lengths sum
+ * to the original. Distance is clamped inside the edge (0.25 ft margins).
+ */
+export function sliceEdge(shape, edgeIndex, distanceFromStart) {
+  const poly = rectToPolygon(shape);
+  if (!poly || !poly.points || poly.points.length < 2) return poly;
+  const pts = poly.points;
+  const i = ((edgeIndex % pts.length) + pts.length) % pts.length;
+  const a = pts[i]; const b = pts[(i + 1) % pts.length];
+  const len = Math.hypot(b.x - a.x, b.y - a.y);
+  if (len < 1e-9) return poly;
+  let d = Number(distanceFromStart);
+  if (!Number.isFinite(d)) d = len / 2;
+  d = Math.min(len - 0.25, Math.max(0.25, d));
+  if (len <= 0.5) return poly;
+  const t = d / len;
+  const np = { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t };
+  const out = pts.map((p) => ({ ...p }));
+  out.splice(i + 1, 0, np);
+  return { ...poly, points: out };
+}
+
+/** Slice at an arbitrary tapped point: project it onto the edge first. */
+export function sliceEdgeAtPoint(shape, edgeIndex, point) {
+  const pts = shapePoints(shape);
+  if (pts.length < 2) return rectToPolygon(shape);
+  const i = ((edgeIndex % pts.length) + pts.length) % pts.length;
+  const proj = projectPointOnEdge(pts[i], pts[(i + 1) % pts.length], point);
+  return sliceEdge(shape, edgeIndex, proj.distFromA);
+}
+
+/** Effective bevel distance after clamping to half the shorter adjacent edge. */
+export function effectiveBevelDistance(points, vertexIndex, distance) {
+  const pts = points || [];
+  if (pts.length < 3) return 0;
+  const i = ((vertexIndex % pts.length) + pts.length) % pts.length;
+  const v = pts[i];
+  const prev = pts[(i - 1 + pts.length) % pts.length];
+  const next = pts[(i + 1) % pts.length];
+  const shorter = Math.min(Math.hypot(v.x - prev.x, v.y - prev.y), Math.hypot(next.x - v.x, next.y - v.y));
+  const d = Number(distance) || 0;
+  return Math.max(0, Math.min(d, shorter / 2));
+}
+
+/**
+ * Bevel (chamfer) corner `vertexIndex`: replace the corner point with two
+ * points set back `distance` ft along each adjacent edge (clamped via
+ * effectiveBevelDistance), joined by a new edge. Net +1 vertex.
+ */
+export function bevelCorner(shape, vertexIndex, distance) {
+  const poly = rectToPolygon(shape);
+  if (!poly || !poly.points || poly.points.length < 3) return poly;
+  const pts = poly.points;
+  const i = ((vertexIndex % pts.length) + pts.length) % pts.length;
+  const d = effectiveBevelDistance(pts, i, distance);
+  if (d <= 0) return poly;
+  const v = pts[i];
+  const prev = pts[(i - 1 + pts.length) % pts.length];
+  const next = pts[(i + 1) % pts.length];
+  const toPrev = Math.hypot(prev.x - v.x, prev.y - v.y) || 1;
+  const toNext = Math.hypot(next.x - v.x, next.y - v.y) || 1;
+  const p1 = { x: v.x + ((prev.x - v.x) / toPrev) * d, y: v.y + ((prev.y - v.y) / toPrev) * d };
+  const p2 = { x: v.x + ((next.x - v.x) / toNext) * d, y: v.y + ((next.y - v.y) / toNext) * d };
+  const out = pts.map((p) => ({ ...p }));
+  out.splice(i, 1, p1, p2);
+  return { ...poly, points: out };
+}
+
+/** Delete a vertex; refuses to go below a triangle (3 vertices). */
+export function deleteVertex(shape, vertexIndex) {
+  const poly = rectToPolygon(shape);
+  if (!poly || !poly.points || poly.points.length <= 3) return poly;
+  const pts = poly.points;
+  const i = ((vertexIndex % pts.length) + pts.length) % pts.length;
+  const out = pts.map((p) => ({ ...p }));
+  out.splice(i, 1);
+  return { ...poly, points: out };
+}
+
 // --- Pitch math ---------------------------------------------------------------
 
 /** Roof pitch X in "X/12" for a slope angle in degrees. */
@@ -280,7 +474,14 @@ function loadStore() {
     const raw = localStorage.getItem(PLAN_STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw);
-      if (parsed && Array.isArray(parsed.plans) && parsed.plans.length) return parsed;
+      if (parsed && Array.isArray(parsed.plans) && parsed.plans.length) {
+        // v1 saves load through the normalizer (rects stay rects until edited).
+        parsed.plans = parsed.plans.map(normalizePlan).filter(Boolean);
+        if (parsed.plans.length) {
+          if (!parsed.plans.find((p) => p.id === parsed.currentId)) parsed.currentId = parsed.plans[0].id;
+          return parsed;
+        }
+      }
     }
   } catch { /* fall through to fresh store */ }
   const plan = emptyPlan();
@@ -320,8 +521,11 @@ export function mountPlan(viewEl) {
     el: viewEl,
     store,
     mode: "floor", // "floor" | "pitch"
-    tool: "select", // "select" | "rect" | "polygon"
+    tool: "select", // "select" | "rect" | "polygon" | "slice"
     selectedId: null,
+    selEdge: null, // { shapeId, index } — selected edge (extrude/slice/length)
+    selVertex: null, // { shapeId, index } — selected corner (bevel/delete)
+    notice: "",
     polyDraft: [], // in-progress polygon points
     view: { cx: 25, cy: 20, widthFt: 55 }, // visible world width in feet
     drag: null,
@@ -384,12 +588,28 @@ export function mountPlan(viewEl) {
     }
     // name label at centroid
     out += `<text class="plan-name" x="${cx}" y="${cy}">${escHtml(s.name || "")}</text>`;
+    // Edge hit targets (fat invisible lines) + selected-edge highlight.
+    // Drawn above the fill so border taps select the edge, not the shape.
+    const hitW = Math.max(0.5, st.view.widthFt * 0.014);
+    for (const e of shapeEdges(s)) {
+      const isEdgeSel = isSel && st.selEdge && st.selEdge.shapeId === s.id && st.selEdge.index === e.index;
+      if (isEdgeSel) out += `<line class="plan-edge-sel" x1="${e.a.x}" y1="${e.a.y}" x2="${e.b.x}" y2="${e.b.y}"/>`;
+      out += `<line class="plan-edge-hit" data-edge="${s.id}:${e.index}" x1="${e.a.x}" y1="${e.a.y}" x2="${e.b.x}" y2="${e.b.y}" stroke-width="${hitW}"/>`;
+    }
     // resize handles for selected rect
     if (isSel && s.type === "rect") {
       for (let i = 0; i < 4; i++) {
         const c = pts[i];
         out += `<circle class="plan-handle" data-handle="${i}" cx="${c.x}" cy="${c.y}" r="${st.view.widthFt * 0.018}"/>`;
       }
+    }
+    // Vertex handles for selected polygons — every corner is draggable,
+    // tappable to select it for Bevel / Delete.
+    if (isSel && s.type === "polygon") {
+      pts.forEach((c, i) => {
+        const isVtxSel = st.selVertex && st.selVertex.shapeId === s.id && st.selVertex.index === i;
+        out += `<circle class="plan-vtx${isVtxSel ? " sel" : ""}" data-vertex="${s.id}:${i}" cx="${c.x}" cy="${c.y}" r="${st.view.widthFt * 0.02}"/>`;
+      });
     }
     return out;
   }
@@ -419,6 +639,35 @@ export function mountPlan(viewEl) {
       <span><strong>${per.toFixed(1)} ft</strong> ${sel ? `perim · ${escHtml(sel.name || "shape")}` : "perimeter"}</span>
       <span><strong>${p.shapes.length}</strong> shape${p.shapes.length === 1 ? "" : "s"}</span>
     </div>`;
+  }
+
+  /** Contextual action bar: reflects edge / vertex / shape selection state. */
+  function contextHtml() {
+    const p = plan(); if (!p) return `<div id="plan-context"></div>`;
+    let inner = "";
+    if (st.notice) inner += `<p class="plan-notice">${escHtml(st.notice)}</p>`;
+    const vtxShape = st.selVertex ? p.shapes.find((s) => s.id === st.selVertex.shapeId) : null;
+    const edgeShape = st.selEdge ? p.shapes.find((s) => s.id === st.selEdge.shapeId) : null;
+    if (vtxShape && st.selVertex) {
+      inner += `<p class="muted">Corner ${st.selVertex.index + 1} of ${escHtml(vtxShape.name || "shape")} selected. Drag it to reshape.</p>
+        <div class="actions">
+          <button type="button" id="ctx-bevel" class="primary">Bevel…</button>
+          <button type="button" id="ctx-del-vertex">Delete vertex</button>
+        </div>`;
+    } else if (edgeShape && st.selEdge) {
+      const e = shapeEdges(edgeShape)[st.selEdge.index];
+      inner += `<p class="muted">Edge selected: <strong>${e ? escHtml(formatFtIn(e.length)) : ""}</strong> of ${escHtml(edgeShape.name || "shape")}. Drag the edge to extrude a bump-out (drag inward for a notch).</p>
+        <div class="actions">
+          <button type="button" id="ctx-extrude" class="primary">Extrude…</button>
+          <button type="button" id="ctx-slice">Slice edge…</button>
+          <button type="button" id="ctx-length">Set length…</button>
+        </div>`;
+    } else if (!selected()) {
+      inner += `<p class="muted">Tap an edge to select it (extrude / slice), tap a corner to bevel it. Slice tool: tap anywhere on an edge to drop a new vertex there.</p>`;
+    } else {
+      inner += `<p class="muted">Shape selected. Tap one of its edges or corners for CAD edits — extrude, slice, bevel.</p>`;
+    }
+    return `<div id="plan-context" class="plan-context">${inner}</div>`;
   }
 
   function pitchHtml() {
@@ -482,6 +731,7 @@ export function mountPlan(viewEl) {
         <button type="button" data-tool="select" class="${st.tool === "select" ? "on" : ""}">Select</button>
         <button type="button" data-tool="rect" class="${st.tool === "rect" ? "on" : ""}">Rectangle</button>
         <button type="button" data-tool="polygon" class="${st.tool === "polygon" ? "on" : ""}">Polygon</button>
+        <button type="button" data-tool="slice" class="${st.tool === "slice" ? "on" : ""}">Slice</button>
         ${st.tool === "polygon" && st.polyDraft.length >= 3 ? `<button type="button" id="plan-close-poly" class="primary">Close shape</button>` : ""}
         ${st.tool === "polygon" && st.polyDraft.length ? `<button type="button" id="plan-cancel-poly">Cancel</button>` : ""}
       </div>
@@ -496,9 +746,10 @@ export function mountPlan(viewEl) {
         ${draftSvg()}
       </svg>
       ${totalsHtml()}
+      ${contextHtml()}
       ${sel ? `<div class="plan-sel">
           <label class="field"><span>Shape name</span><input id="plan-shape-name" type="text" value="${escHtml(sel.name || "")}"></label>
-          <p class="muted">${sel.type} · ${shapeArea(sel).toFixed(1)} sq ft · ${shapePerimeter(sel).toFixed(1)} ft perimeter. Tap any dimension label to type an exact length.</p>
+          <p class="muted">${sel.type} · ${shapeArea(sel).toFixed(1)} sq ft · ${shapePerimeter(sel).toFixed(1)} ft perimeter. Tap a dimension for exact length, an edge to extrude/slice, a corner to bevel.</p>
           <div class="actions"><button type="button" id="plan-del-shape">Delete shape</button></div>
         </div>` : `<p class="muted">Rectangle: drag to draw. Polygon: tap points, then Close. Select: drag to move, drag corners to resize, tap a dimension to set its exact length. Grid snaps to 0.5 ft.</p>`}
       <div class="actions">
@@ -530,6 +781,93 @@ export function mountPlan(viewEl) {
       }
       copyBtn.textContent = ok ? "Copied ✓" : "Copy failed — long-press to copy";
       setTimeout(() => render(), 900);
+    };
+  }
+
+  /** Re-render only the contextual action bar (keeps an in-progress SVG drag alive). */
+  function refreshContext() {
+    const ctx = st.el.querySelector("#plan-context");
+    if (!ctx) return;
+    const tmp = document.createElement("div");
+    tmp.innerHTML = contextHtml();
+    ctx.replaceWith(tmp.firstElementChild);
+    bindContext();
+  }
+
+  function replaceShape(oldShape, newShape) {
+    const p = plan();
+    let idx = p.shapes.indexOf(oldShape);
+    if (idx < 0 && oldShape?.id) idx = p.shapes.findIndex((s) => s.id === oldShape.id);
+    if (idx >= 0) p.shapes[idx] = newShape;
+    return newShape;
+  }
+
+  function bindContext() {
+    const p = plan(); if (!p) return;
+    const bevelBtn = st.el.querySelector("#ctx-bevel");
+    if (bevelBtn) bevelBtn.onclick = () => {
+      const s = p.shapes.find((x) => x.id === st.selVertex?.shapeId);
+      if (!s || !st.selVertex) return;
+      const raw = window.prompt("Bevel distance from the corner (ft)", "1");
+      if (raw == null) return;
+      const d = parseLengthInput(raw);
+      if (!Number.isFinite(d) || d <= 0) return;
+      const poly = rectToPolygon(s);
+      const eff = effectiveBevelDistance(poly.points, st.selVertex.index, d);
+      replaceShape(s, bevelCorner(s, st.selVertex.index, d));
+      st.selVertex = { shapeId: s.id, index: st.selVertex.index }; // first chamfer point keeps the index
+      st.notice = eff < d ? `Bevel clamped to ${Math.round(eff * 100) / 100} ft (half the shorter adjacent edge).` : `Corner beveled at ${eff} ft.`;
+      persist(); render();
+    };
+    const delVtxBtn = st.el.querySelector("#ctx-del-vertex");
+    if (delVtxBtn) delVtxBtn.onclick = () => {
+      const s = p.shapes.find((x) => x.id === st.selVertex?.shapeId);
+      if (!s || !st.selVertex) return;
+      if (shapePoints(s).length <= 3) { st.notice = "A shape needs at least 3 corners."; render(); return; }
+      replaceShape(s, deleteVertex(s, st.selVertex.index));
+      st.selVertex = null;
+      st.notice = "Vertex deleted.";
+      persist(); render();
+    };
+    const extrudeBtn = st.el.querySelector("#ctx-extrude");
+    if (extrudeBtn) extrudeBtn.onclick = () => {
+      const s = p.shapes.find((x) => x.id === st.selEdge?.shapeId);
+      if (!s || !st.selEdge) return;
+      const raw = window.prompt("Extrude this edge outward by how many feet? (negative cuts a notch)", "2");
+      if (raw == null) return;
+      const d = parseLengthInput(raw);
+      if (!Number.isFinite(d) || d === 0) return;
+      replaceShape(s, extrudeEdge(s, st.selEdge.index, snapFt(d)));
+      st.notice = `Edge extruded ${snapFt(d)} ft. New edges have their own dimensions now.`;
+      persist(); render();
+    };
+    const sliceBtn = st.el.querySelector("#ctx-slice");
+    if (sliceBtn) sliceBtn.onclick = () => {
+      const s = p.shapes.find((x) => x.id === st.selEdge?.shapeId);
+      if (!s || !st.selEdge) return;
+      const e = shapeEdges(s)[st.selEdge.index];
+      const raw = window.prompt(`Insert a vertex how many feet along this ${e ? formatFtIn(e.length) : ""} edge (from its first corner)?`, e ? String(Math.round(e.length / 2 * 100) / 100) : "");
+      if (raw == null) return;
+      const d = parseLengthInput(raw);
+      if (!Number.isFinite(d) || d <= 0) return;
+      const newIdx = st.selEdge.index + 1;
+      replaceShape(s, sliceEdge(s, st.selEdge.index, d));
+      st.selEdge = null;
+      st.selVertex = { shapeId: s.id, index: newIdx };
+      st.notice = "Edge sliced — drag the new vertex to shape an L or a notch.";
+      persist(); render();
+    };
+    const lengthBtn = st.el.querySelector("#ctx-length");
+    if (lengthBtn) lengthBtn.onclick = () => {
+      const s = p.shapes.find((x) => x.id === st.selEdge?.shapeId);
+      if (!s || !st.selEdge) return;
+      const e = shapeEdges(s)[st.selEdge.index];
+      const raw = window.prompt(`Exact length for this edge (ft, or 12' 6")`, e ? String(Math.round(e.length * 100) / 100) : "");
+      if (raw == null) return;
+      const len = parseLengthInput(raw);
+      if (!Number.isFinite(len) || len <= 0) return;
+      replaceShape(s, rescaleShapeEdge(s, st.selEdge.index, len));
+      persist(); render();
     };
   }
 
@@ -579,8 +917,9 @@ export function mountPlan(viewEl) {
     const delShape = st.el.querySelector("#plan-del-shape");
     if (delShape) delShape.onclick = () => {
       p.shapes = p.shapes.filter((s) => s.id !== st.selectedId);
-      st.selectedId = null; persist(); render();
+      st.selectedId = null; st.selEdge = null; st.selVertex = null; persist(); render();
     };
+    bindContext();
 
     const svg = svgEl();
     if (!svg) return;
@@ -600,7 +939,63 @@ export function mountPlan(viewEl) {
         if (!Number.isFinite(len) || len <= 0) return;
         const idx = p.shapes.indexOf(shape);
         p.shapes[idx] = rescaleShapeEdge(shape, Number(ei), len);
-        st.selectedId = sid; persist(); render();
+        st.selectedId = sid; st.selEdge = { shapeId: sid, index: Number(ei) }; st.selVertex = null; persist(); render();
+        return;
+      }
+      // Slice tool: tap near any edge -> drop a vertex at the projected point.
+      if (st.tool === "slice") {
+        let best = null;
+        for (const s of p.shapes) {
+          shapeEdges(s).forEach((e) => {
+            const proj = projectPointOnEdge(e.a, e.b, w);
+            if (proj.t > 0.02 && proj.t < 0.98 && (!best || proj.dist < best.proj.dist)) best = { s, e, proj };
+          });
+        }
+        if (best && best.proj.dist <= Math.max(1, st.view.widthFt * 0.03)) {
+          const distFromA = snapFt(best.proj.distFromA);
+          const newShape = sliceEdge(best.s, best.e.index, distFromA);
+          replaceShape(best.s, newShape);
+          st.selectedId = best.s.id;
+          st.selEdge = null;
+          st.selVertex = { shapeId: best.s.id, index: best.e.index + 1 };
+          st.notice = "Vertex added — drag it to shape an L or a notch, or Bevel it.";
+          persist(); render();
+        } else {
+          st.notice = "Slice: tap right on an edge to add a vertex there.";
+          render();
+        }
+        return;
+      }
+      // Vertex handle: select the corner and drag it to reshape the polygon.
+      const vertexEl = evt.target.closest?.("[data-vertex]");
+      if (vertexEl && st.tool === "select") {
+        const [sid, vi] = vertexEl.dataset.vertex.split(":");
+        const s = p.shapes.find((x) => x.id === sid);
+        if (s?.type === "polygon") {
+          st.selectedId = sid;
+          st.selVertex = { shapeId: sid, index: Number(vi) };
+          st.selEdge = null;
+          st.drag = { kind: "vertex", shapeId: sid, index: Number(vi) };
+          svg.setPointerCapture(evt.pointerId);
+          refreshSvgOnly(); refreshContext();
+        }
+        return;
+      }
+      // Edge hit line: select the edge; dragging it EXTRUDES (design choice:
+      // drag-on-edge = extrude, drag-on-interior = move the whole shape).
+      const edgeEl = evt.target.closest?.("[data-edge]");
+      if (edgeEl && st.tool === "select") {
+        const [sid, ei] = edgeEl.dataset.edge.split(":");
+        const s = p.shapes.find((x) => x.id === sid);
+        if (s) {
+          st.selectedId = sid;
+          st.selEdge = { shapeId: sid, index: Number(ei) };
+          st.selVertex = null;
+          const poly = rectToPolygon(s);
+          st.drag = { kind: "extrude", shapeId: sid, index: Number(ei), orig: poly, normal: edgeOutwardNormal(poly.points, Number(ei)), a: poly.points[Number(ei)], moved: false };
+          svg.setPointerCapture(evt.pointerId);
+          refreshSvgOnly(); refreshContext();
+        }
         return;
       }
       const handleEl = evt.target.closest?.("[data-handle]");
@@ -634,12 +1029,13 @@ export function mountPlan(viewEl) {
         const s = p.shapes.find((x) => x.id === shapeEl.dataset.shape);
         if (s) {
           st.selectedId = s.id;
+          st.selEdge = null; st.selVertex = null;
           st.drag = { kind: "move", shapeId: s.id, start: w, orig: JSON.parse(JSON.stringify(s)) };
           svg.setPointerCapture(evt.pointerId);
           render();
         }
       } else {
-        st.selectedId = null;
+        st.selectedId = null; st.selEdge = null; st.selVertex = null;
         st.drag = { kind: "pan", start: w, origView: { ...st.view } };
         svg.setPointerCapture(evt.pointerId);
       }
@@ -653,6 +1049,27 @@ export function mountPlan(viewEl) {
       if (d.kind === "pan") {
         st.view.cx = d.origView.cx - (w.x - d.start.x);
         st.view.cy = d.origView.cy - (w.y - d.start.y);
+        refreshSvgOnly(); return;
+      }
+      if (d.kind === "vertex") {
+        const s = p.shapes.find((x) => x.id === d.shapeId);
+        if (s?.type === "polygon" && s.points[d.index]) {
+          s.points[d.index] = { x: snapFt(w.x), y: snapFt(w.y) };
+          refreshSvgOnly();
+        }
+        return;
+      }
+      if (d.kind === "extrude") {
+        // Dragging a selected edge extrudes it: the edge's translated copy
+        // follows the drag distance along the outward normal (negative =
+        // inward notch). Recomputed from the drag-start outline every move,
+        // so the preview never accumulates error.
+        const dist = snapFt((w.x - d.a.x) * d.normal.x + (w.y - d.a.y) * d.normal.y);
+        const s = p.shapes.find((x) => x.id === d.shapeId);
+        if (!s) return;
+        if (dist === 0) { replaceShape(s, d.orig); refreshSvgOnly(); return; }
+        d.moved = true;
+        replaceShape(s, extrudeEdge(d.orig, d.index, dist));
         refreshSvgOnly(); return;
       }
       if (d.kind === "move") {
@@ -687,7 +1104,7 @@ export function mountPlan(viewEl) {
           p.shapes.push(shape); st.selectedId = shape.id; persist();
         }
       }
-      if (d.kind === "move" || d.kind === "resize") persist();
+      if (d.kind === "move" || d.kind === "resize" || d.kind === "vertex" || d.kind === "extrude") persist();
       render();
     };
     svg.addEventListener("pointerup", endDrag);

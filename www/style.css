@@ -3735,4 +3735,13 @@ body.gc-desktop .hs-map-shell .leaflet-control-zoom {
 .plan-slider-lab input[type=range]{accent-color:var(--phos);min-height:2.6rem}
 .plan-payoff{border:1px solid var(--phos);background:var(--panel);padding:.85rem;border-radius:var(--radius);font-size:1.02rem;line-height:1.5}
 .plan-payoff strong{color:var(--phos)}
+/* --- Plan v2 CAD edits (v0.2.367): edge / vertex selection, context bar --- */
+.plan-edge-hit{stroke:transparent;fill:none;cursor:grab;pointer-events:stroke}
+.plan-edge-sel{stroke:#fff;stroke-width:.3;fill:none;pointer-events:none;stroke-linecap:round}
+.plan-vtx{fill:#0b0b0d;stroke:#fff;stroke-width:.14;cursor:grab}
+.plan-vtx.sel{fill:var(--phos);stroke:#fff;stroke-width:.18}
+.plan-context{border:1px solid var(--line);background:var(--panel);padding:.65rem .75rem;border-radius:var(--radius)}
+.plan-context .actions{display:flex;flex-wrap:wrap;gap:.4rem;margin-top:.45rem}
+.plan-context .actions button{min-height:3rem;padding:.6rem .9rem}
+.plan-notice{color:var(--phos);font-size:13px;margin:0 0 .35rem}
 /* === End Plan === */
