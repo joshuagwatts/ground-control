@@ -3751,4 +3751,19 @@ body.gc-desktop .hs-map-shell .leaflet-control-zoom {
 .plan-context .actions{display:flex;flex-wrap:wrap;gap:.4rem;margin-top:.45rem}
 .plan-context .actions button{min-height:3rem;padding:.6rem .9rem}
 .plan-notice{color:var(--phos);font-size:13px;margin:0 0 .35rem}
+/* --- Plan v4: Measurements panel, inline face-length editors, dim hit area --- */
+.plan-dim.sel{fill:#fff}
+.plan-dim-hit{fill:transparent;pointer-events:all;cursor:pointer}
+.plan-faces{margin-top:.6rem;border-top:1px solid var(--line);padding-top:.55rem}
+.plan-faces h4{margin:0 0 .3rem;font-size:.95rem;color:var(--text)}
+.plan-face-row{display:flex;align-items:center;gap:.55rem;min-height:2.75rem;padding:.3rem .45rem;border-top:1px solid var(--line);cursor:pointer}
+.plan-face-row.on{background:rgba(255,204,0,.13);box-shadow:inset 3px 0 0 var(--phos)}
+.plan-face-row .plan-face-name{font-weight:650;min-width:3.6rem}
+.plan-face-len{margin-left:auto;min-height:2.75rem;min-width:6.5rem;padding:.55rem .8rem;font-size:1rem;font-weight:650;color:var(--phos)}
+.plan-face-row button{min-height:2.75rem;padding:.55rem .8rem}
+.plan-face-input{flex:1;min-width:5rem;min-height:2.75rem;padding:.5rem .6rem;font-size:1rem}
+.plan-face-edit{display:flex;align-items:center;flex-wrap:wrap;gap:.45rem;margin-top:.45rem}
+.plan-face-edit label{font-size:.9rem;color:var(--muted)}
+.plan-face-edit input{flex:1;min-width:6rem;min-height:3rem;padding:.55rem .6rem;font-size:1rem}
+.plan-face-edit button{min-height:3rem;padding:.6rem 1rem}
 /* === End Plan === */

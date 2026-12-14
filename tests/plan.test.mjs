@@ -9,6 +9,7 @@ import {
   pitchReadout, pitchedEstimate, tiltFromOrientation, buildPlanSummary,
   cloneShapes, createHistory, pushHistory, canUndo, canRedo, undoHistory, redoHistory,
   pointInPolygon, shapeAtPoint,
+  shapeFaces, pinchFromPoints, pinchTransform, MIN_VIEW_FT, MAX_VIEW_FT,
 } from "../www/plan.js";
 
 function assert(cond, msg) { if (!cond) throw new Error(msg); }
@@ -244,6 +245,97 @@ assert(shapeAtPoint([], { x: 0, y: 0 }) === null, "hit: no shapes -> null");
   const restored = undoHistory(h, liveShapes);
   assert(JSON.stringify(restored) === JSON.stringify(startShapes), "one undo returns to the drag-start shapes");
   assert(!canUndo(h), "no leftover steps from individual moves");
+}
+
+// --- v4 face list (Measurements panel derivation) --------------------------------
+// rect: 4 faces in outline order — top, right, bottom, left — labelled Face 1..4
+{
+  const faces = shapeFaces(rect); // 12.5 x 10 rect
+  assert(faces.length === 4, `rect face count ${faces.length}`);
+  assert(faces.map((f) => f.label).join(",") === "Face 1,Face 2,Face 3,Face 4", "face labels in outline order");
+  assert(faces.map((f) => f.index).join(",") === "0,1,2,3", "face indices in outline order");
+  assert(near(faces[0].length, 12.5) && near(faces[1].length, 10) && near(faces[2].length, 12.5) && near(faces[3].length, 10), "rect face lengths top/right/bottom/left");
+}
+// polygon: one face per point, outline order, lengths match shapeEdges
+{
+  const faces = shapeFaces(square);
+  assert(faces.length === 4 && faces.every((f, i) => near(f.length, 10) && f.index === i), "square faces all 10 ft in order");
+  const lFaces = shapeFaces({ id: "L", type: "polygon", name: "L", points: lShape });
+  assert(lFaces.length === 6, `L-shape face count ${lFaces.length}`);
+  assert(near(lFaces.reduce((n, f) => n + f.length, 0), polygonPerimeter(lShape)), "face lengths sum to the perimeter");
+}
+// face-length edit on a polygon via the rescale helper: target face exact,
+// its FIRST endpoint stays put, the second endpoint slides along the face
+{
+  // Face 3 of the square is (10,10) -> (0,10); set it to 20 ft.
+  const edited = rescaleShapeEdge(square, 2, 20);
+  const faces = shapeFaces(edited);
+  assert(near(faces[2].length, 20), `edited face length ${faces[2].length}`);
+  assert(near(edited.points[2].x, 10) && near(edited.points[2].y, 10), "edited face start point fixed");
+  assert(near(edited.points[3].x, -10) && near(edited.points[3].y, 10), "edited face end point slid along the face direction");
+  assert(near(edited.points[0].x, 0) && near(edited.points[1].x, 10), "unrelated points untouched");
+  // the face list the panel shows is the same derivation the editor applies
+  const f0 = shapeFaces(square)[0];
+  assert(near(rescaleShapeEdge(square, f0.index, 15).points[1].x, 15), "panel face index drives the rescale");
+}
+
+// --- v4 pinch navigation (pure) ---------------------------------------------------
+// pinch descriptor: midpoint + distance between the two pointers
+{
+  const pin = pinchFromPoints({ x: 0, y: 0 }, { x: 30, y: 40 });
+  assert(near(pin.midX, 15) && near(pin.midY, 20) && near(pin.dist, 50), "pinch midpoint + distance");
+}
+const canvas400 = { w: 400, h: 300 };
+const view0 = { cx: 25, cy: 20, widthFt: 50 }; // 8 px per foot on a 400px canvas
+// world point under a screen point, for anchor assertions
+function worldUnder(view, canvas, sx, sy) {
+  const ppf = canvas.w / view.widthFt;
+  return { x: view.cx + (sx - canvas.w / 2) / ppf, y: view.cy + (sy - canvas.h / 2) / ppf };
+}
+// pinch zoom-in anchored at the midpoint: the plan point under the midpoint
+// is the same before and after
+{
+  const prev = { midX: 100, midY: 150, dist: 100 };
+  const next = { midX: 100, midY: 150, dist: 200 };
+  const v1 = pinchTransform(view0, canvas400, prev, next);
+  assert(near(v1.widthFt, 25), `pinch 2x zoom width ${v1.widthFt}`);
+  const a0 = worldUnder(view0, canvas400, prev.midX, prev.midY);
+  const a1 = worldUnder(v1, canvas400, next.midX, next.midY);
+  assert(near(a0.x, a1.x, 1e-9) && near(a0.y, a1.y, 1e-9), "pinch anchor point stays under the midpoint");
+  assert(near(a0.x, 12.5) && near(a0.y, 20), "anchor math sanity");
+}
+// pure two-finger move (same spread) = pure pan: scale unchanged, the plan
+// follows the fingers (midpoint moves +40,+20 px -> centre moves -5,-2.5 ft)
+{
+  const prev = { midX: 100, midY: 150, dist: 100 };
+  const next = { midX: 140, midY: 170, dist: 100 };
+  const v1 = pinchTransform(view0, canvas400, prev, next);
+  assert(near(v1.widthFt, 50), "two-finger drag keeps the scale");
+  assert(near(v1.cx, 20) && near(v1.cy, 17.5), `two-finger drag pans ${v1.cx},${v1.cy}`);
+  const a0 = worldUnder(view0, canvas400, prev.midX, prev.midY);
+  const a1 = worldUnder(v1, canvas400, next.midX, next.midY);
+  assert(near(a0.x, a1.x, 1e-9) && near(a0.y, a1.y, 1e-9), "panned plan point tracks the fingers");
+}
+// pinch + pan combined: anchor still holds
+{
+  const prev = { midX: 200, midY: 150, dist: 80 };
+  const next = { midX: 260, midY: 120, dist: 160 };
+  const v1 = pinchTransform(view0, canvas400, prev, next);
+  assert(near(v1.widthFt, 25), "combined pinch zoom width");
+  const a0 = worldUnder(view0, canvas400, prev.midX, prev.midY);
+  const a1 = worldUnder(v1, canvas400, next.midX, next.midY);
+  assert(near(a0.x, a1.x, 1e-9) && near(a0.y, a1.y, 1e-9), "combined pinch+pan anchor holds");
+}
+// zoom clamps to the same range as the + / - buttons
+{
+  const prev = { midX: 200, midY: 150, dist: 10 };
+  const zoomIn = pinchTransform(view0, canvas400, prev, { midX: 200, midY: 150, dist: 1000 });
+  assert(near(zoomIn.widthFt, MIN_VIEW_FT), `pinch zoom-in clamps at ${MIN_VIEW_FT} ft`);
+  const zoomOut = pinchTransform(view0, canvas400, prev, { midX: 200, midY: 150, dist: 1 });
+  assert(near(zoomOut.widthFt, MAX_VIEW_FT), `pinch zoom-out clamps at ${MAX_VIEW_FT} ft`);
+  // degenerate input is a no-op, not a NaN view
+  const noop = pinchTransform(view0, canvas400, prev, { midX: 200, midY: 150, dist: 0 });
+  assert(Number.isFinite(noop.cx) && Number.isFinite(noop.widthFt), "zero-distance pinch stays finite");
 }
 
 console.log("plan.test.mjs ok");

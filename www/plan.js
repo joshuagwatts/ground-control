@@ -116,6 +116,15 @@ export function shapeEdges(s) {
   });
 }
 
+/**
+ * Faces of a shape in outline order, for the Measurements panel:
+ * [{ index, label: "Face 1", a, b, length }, ...] — one entry per edge,
+ * Face 1 is the first edge (top edge for a rect), going around the outline.
+ */
+export function shapeFaces(s) {
+  return shapeEdges(s).map((e) => ({ ...e, label: `Face ${e.index + 1}` }));
+}
+
 export function totalArea(shapes) {
   return (shapes || []).reduce((n, s) => n + shapeArea(s), 0);
 }
@@ -428,6 +437,47 @@ export function shapeAtPoint(shapes, point) {
   return null;
 }
 
+// --- Multi-touch navigation (pure) --------------------------------------------
+// The plan view is { cx, cy, widthFt }: the world point at the centre of the
+// canvas and how many feet fit across its width. A pinch is described by the
+// two pointers' midpoint (px, relative to the canvas top-left) and the
+// distance between them (px).
+
+export const MIN_VIEW_FT = 10;
+export const MAX_VIEW_FT = 200;
+
+export function pinchFromPoints(p1, p2) {
+  return {
+    midX: (p1.x + p2.x) / 2,
+    midY: (p1.y + p2.y) / 2,
+    dist: Math.hypot(p2.x - p1.x, p2.y - p1.y),
+  };
+}
+
+/**
+ * New view for a pinch moving from `prev` to `next` on a canvas of
+ * { w, h } px. The plan point under the pointers' midpoint stays under the
+ * midpoint (zoom is anchored there), moving the midpoint pans, and the
+ * width is clamped to the same range as the + / - zoom buttons.
+ */
+export function pinchTransform(view, canvas, prev, next) {
+  const w = Number(canvas?.w) || 0;
+  const h = Number(canvas?.h) || 0;
+  if (!view || w <= 0 || h <= 0 || !prev || !next) return view;
+  const ppf = w / view.widthFt; // px per foot (same for y: view height in ft = widthFt * h / w)
+  const anchorX = view.cx + (prev.midX - w / 2) / ppf;
+  const anchorY = view.cy + (prev.midY - h / 2) / ppf;
+  let widthFt = view.widthFt;
+  if (prev.dist > 1e-6 && next.dist > 1e-6) widthFt = view.widthFt * (prev.dist / next.dist);
+  widthFt = Math.min(MAX_VIEW_FT, Math.max(MIN_VIEW_FT, widthFt));
+  const ppf2 = w / widthFt;
+  return {
+    cx: anchorX - (next.midX - w / 2) / ppf2,
+    cy: anchorY - (next.midY - h / 2) / ppf2,
+    widthFt,
+  };
+}
+
 // --- Pitch math ---------------------------------------------------------------
 
 /** Roof pitch X in "X/12" for a slope angle in degrees. */
@@ -605,6 +655,10 @@ export function mountPlan(viewEl) {
     selectedId: null,
     selEdge: null, // { shapeId, index } — selected edge (extend/slice/length)
     selVertex: null, // { shapeId, index } — selected corner (bevel/delete)
+    editFace: null, // { shapeId, index } — face whose inline length editor is open
+    pointers: new Map(), // pointerId -> {x,y} canvas-relative px (multi-touch nav)
+    nav: null, // active two-finger gesture { prev: pinch }
+    navLock: false, // after a pinch, ignore the leftover finger until all fingers are up
     notice: "",
     polyDraft: [], // in-progress polygon points
     view: { cx: 25, cy: 20, widthFt: 55 }, // visible world width in feet
@@ -712,7 +766,14 @@ export function mountPlan(viewEl) {
       const mx = (e.a.x + e.b.x) / 2, my = (e.a.y + e.b.y) / 2;
       let ox = mx - cx, oy = my - cy;
       const ol = Math.hypot(ox, oy) || 1; ox = (ox / ol) * 1.1; oy = (oy / ol) * 1.1;
-      out += `<text class="plan-dim" data-dim="${s.id}:${e.index}" x="${mx + ox}" y="${my + oy}">${escHtml(formatFtIn(e.length))}</text>`;
+      const lx = mx + ox, ly = my + oy;
+      const isFaceSel = isSel && st.selEdge && st.selEdge.shapeId === s.id && st.selEdge.index === e.index;
+      out += `<text class="plan-dim${isFaceSel ? " sel" : ""}" data-dim="${s.id}:${e.index}" x="${lx}" y="${ly}">${escHtml(formatFtIn(e.length))}</text>`;
+      // Invisible finger-sized hit box over the label: the text glyphs alone
+      // are only a few px tall on a phone, so tapping the label needs this.
+      const hitW = Math.max(4, st.view.widthFt * 0.13);
+      const hitH = Math.max(2.6, st.view.widthFt * 0.065);
+      out += `<rect class="plan-dim-hit" data-dim="${s.id}:${e.index}" x="${lx - hitW / 2}" y="${ly - hitH / 2}" width="${hitW}" height="${hitH}"/>`;
     }
     // name label at centroid
     out += `<text class="plan-name" x="${cx}" y="${cy}">${escHtml(s.name || "")}</text>`;
@@ -784,11 +845,16 @@ export function mountPlan(viewEl) {
         </div>`;
     } else if (edgeShape && st.selEdge) {
       const e = shapeEdges(edgeShape)[st.selEdge.index];
-      inner += `<p class="muted">Edge selected: <strong>${e ? escHtml(formatFtIn(e.length)) : ""}</strong> of ${escHtml(edgeShape.name || "shape")}. Drag the edge to extend the outline out (drag inward for a notch).</p>
+      const faceNo = st.selEdge.index + 1;
+      inner += `<p class="muted"><strong>Face ${faceNo}</strong> of ${escHtml(edgeShape.name || "shape")} selected — currently <strong>${e ? escHtml(formatFtIn(e.length)) : ""}</strong>. Type a new length and tap Apply (the next face adjusts). Or drag the edge to extend the outline out (drag inward for a notch).</p>
+        <div class="plan-face-edit">
+          <label for="ctx-face-len">Face ${faceNo} length (ft)</label>
+          <input id="ctx-face-len" type="text" inputmode="decimal" value="${e ? Math.round(e.length * 100) / 100 : ""}" placeholder="${e ? escHtml(formatFtIn(e.length)) : ""}">
+          <button type="button" id="ctx-face-apply" class="primary">Apply</button>
+        </div>
         <div class="actions">
-          <button type="button" id="ctx-extrude" class="primary">Extend edge…</button>
+          <button type="button" id="ctx-extrude">Extend edge…</button>
           <button type="button" id="ctx-slice">Slice edge…</button>
-          <button type="button" id="ctx-length">Set length…</button>
         </div>`;
     } else if (!selected()) {
       inner += `<p class="muted">Tap an edge to select it (extend / slice), tap a corner to bevel it. Slice tool: tap anywhere on an edge to drop a new vertex there.</p>`;
@@ -958,7 +1024,76 @@ export function mountPlan(viewEl) {
         <label class="field"><span>Shape name</span><input id="plan-shape-name" type="text" value="${escHtml(sel.name || "")}"></label>
         <p class="muted">${escHtml(sel.name || "Shape")} · ${sel.type} · ${shapeArea(sel).toFixed(1)} sq ft · ${shapePerimeter(sel).toFixed(1)} ft perimeter. Tap a dimension for exact length, an edge to extend/slice, a corner to bevel.</p>
         <div class="actions"><button type="button" class="plan-del-btn" data-del-shape>Delete shape</button></div>
+        ${facesHtml(sel)}
       </div>`;
+  }
+
+  /**
+   * Measurements panel: EVERY face of the selected shape as a big tappable
+   * row, in outline order. Tapping a row selects that face on the canvas;
+   * tapping its length opens an inline editor right in the row (no prompt).
+   * The row for the canvas-selected face is highlighted, and vice versa.
+   */
+  function facesHtml(sel) {
+    const faces = shapeFaces(sel);
+    if (!faces.length) return "";
+    const rows = faces.map((f) => {
+      const isOn = st.selEdge && st.selEdge.shapeId === sel.id && st.selEdge.index === f.index;
+      const isEditing = isOn && st.editFace && st.editFace.shapeId === sel.id && st.editFace.index === f.index;
+      if (isEditing) {
+        return `<div class="plan-face-row on editing" data-face-row="${f.index}">
+          <span class="plan-face-name">${f.label}</span>
+          <input class="plan-face-input" data-face-input type="text" inputmode="decimal" value="${Math.round(f.length * 100) / 100}" aria-label="${f.label} length in feet">
+          <button type="button" class="primary" data-face-apply>Apply</button>
+          <button type="button" data-face-cancel>Cancel</button>
+        </div>`;
+      }
+      return `<div class="plan-face-row${isOn ? " on" : ""}" data-face-row="${f.index}">
+          <span class="plan-face-name">${f.label}</span>
+          <button type="button" class="plan-face-len" data-face-edit="${f.index}" aria-label="Edit ${f.label} length">${escHtml(formatFtIn(f.length))}</button>
+        </div>`;
+    }).join("");
+    return `<div class="plan-faces"><h4>Measurements — tap a length to change it</h4>${rows}
+      <p class="muted">Setting a face moves its far corner along the face, so the next face's length changes too — the list above always shows the current lengths.</p></div>`;
+  }
+
+  /** Select a face (edge) of a shape: canvas highlight, context bar and
+   *  Measurements panel all read the same selEdge state, so they stay in sync. */
+  function selectFace(shapeId, index) {
+    st.selectedId = shapeId;
+    st.selEdge = { shapeId, index };
+    st.selVertex = null;
+    refreshSelectionUi();
+  }
+
+  /**
+   * Set face `index` of a shape to the typed length — one undo step, using
+   * the shared edge-rescale logic. Returns true when the edit was applied.
+   */
+  function applyFaceLength(shapeId, index, raw) {
+    const p = plan(); if (!p) return false;
+    const shape = p.shapes.find((s) => s.id === shapeId);
+    if (!shape) return false;
+    const len = parseLengthInput(raw);
+    if (!Number.isFinite(len) || len <= 0) {
+      st.notice = `Couldn't read that length — try 12.5 or 12' 6".`;
+      render();
+      return false;
+    }
+    snapshotBefore();
+    replaceShape(shape, rescaleShapeEdge(shape, index, len));
+    st.selectedId = shapeId;
+    st.selEdge = { shapeId, index };
+    st.selVertex = null;
+    st.editFace = null;
+    st.notice = `Face ${index + 1} set to ${formatFtIn(len)}.`;
+    persist(); render();
+    return true;
+  }
+
+  function focusFaceInput() {
+    const inp = st.el.querySelector(".plan-face-input") || st.el.querySelector("#ctx-face-len");
+    if (inp) { inp.focus(); if (inp.select) inp.select(); }
   }
 
   function bindSelPanel() {
@@ -968,6 +1103,38 @@ export function mountPlan(viewEl) {
       if (s.name !== shapeName.value) { snapshotBefore(); s.name = shapeName.value; persist(); render(); }
     };
     st.el.querySelectorAll("#plan-selwrap [data-del-shape]").forEach((b) => { b.onclick = () => deleteSelectedShape(); });
+    // Measurements panel rows: tap a row to select that face on the canvas,
+    // tap its length to open the inline editor, Apply commits one undo step.
+    const sel = selected();
+    st.el.querySelectorAll("#plan-selwrap [data-face-row]").forEach((row) => {
+      row.addEventListener("click", (evt) => {
+        if (!sel) return;
+        if (evt.target.closest("button, input")) return; // buttons/inputs have their own handlers
+        selectFace(sel.id, Number(row.dataset.faceRow));
+      });
+    });
+    st.el.querySelectorAll("#plan-selwrap [data-face-edit]").forEach((b) => {
+      b.onclick = () => {
+        if (!sel) return;
+        const idx = Number(b.dataset.faceEdit);
+        st.editFace = { shapeId: sel.id, index: idx };
+        selectFace(sel.id, idx);
+        focusFaceInput();
+      };
+    });
+    const faceApply = st.el.querySelector("#plan-selwrap [data-face-apply]");
+    if (faceApply) faceApply.onclick = () => {
+      if (!sel || !st.editFace) return;
+      const inp = st.el.querySelector("#plan-selwrap .plan-face-input");
+      applyFaceLength(sel.id, st.editFace.index, inp ? inp.value : "");
+    };
+    const faceCancel = st.el.querySelector("#plan-selwrap [data-face-cancel]");
+    if (faceCancel) faceCancel.onclick = () => { st.editFace = null; refreshSelWrap(); refreshContext(); };
+    const faceInput = st.el.querySelector("#plan-selwrap .plan-face-input");
+    if (faceInput) faceInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") { e.preventDefault(); if (sel && st.editFace) applyFaceLength(sel.id, st.editFace.index, faceInput.value); }
+      if (e.key === "Escape") { st.editFace = null; refreshSelWrap(); refreshContext(); }
+    });
   }
 
   /** Re-render just the selected-shape panel (keeps an in-progress SVG drag alive). */
@@ -1056,19 +1223,18 @@ export function mountPlan(viewEl) {
       st.notice = "Edge sliced — drag the new vertex to shape an L or a notch.";
       persist(); render();
     };
-    const lengthBtn = st.el.querySelector("#ctx-length");
-    if (lengthBtn) lengthBtn.onclick = () => {
-      const s = p.shapes.find((x) => x.id === st.selEdge?.shapeId);
-      if (!s || !st.selEdge) return;
-      const e = shapeEdges(s)[st.selEdge.index];
-      const raw = window.prompt(`Exact length for this edge (ft, or 12' 6")`, e ? String(Math.round(e.length * 100) / 100) : "");
-      if (raw == null) return;
-      const len = parseLengthInput(raw);
-      if (!Number.isFinite(len) || len <= 0) return;
-      snapshotBefore();
-      replaceShape(s, rescaleShapeEdge(s, st.selEdge.index, len));
-      persist(); render();
+    // Context-bar inline face-length field (replaces the old prompt flow):
+    // Apply — or Enter in the field — commits one undo step.
+    const ctxApply = st.el.querySelector("#ctx-face-apply");
+    if (ctxApply) ctxApply.onclick = () => {
+      if (!st.selEdge) return;
+      const inp = st.el.querySelector("#ctx-face-len");
+      applyFaceLength(st.selEdge.shapeId, st.selEdge.index, inp ? inp.value : "");
     };
+    const ctxLen = st.el.querySelector("#ctx-face-len");
+    if (ctxLen) ctxLen.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") { e.preventDefault(); if (st.selEdge) applyFaceLength(st.selEdge.shapeId, st.selEdge.index, ctxLen.value); }
+    });
   }
 
   function bindFloor() {
@@ -1119,24 +1285,64 @@ export function mountPlan(viewEl) {
 
     const svg = svgEl();
     if (!svg) return;
-    svg.style.touchAction = "none";
+    svg.style.touchAction = "none"; // also in CSS: the browser must not hijack canvas gestures
+
+    // Multi-touch state lives on `st`, but a fresh SVG element is bound on
+    // every render — start each bind with no fingers down.
+    st.pointers = new Map();
+    st.nav = null;
+    st.navLock = false;
+
+    const relPt = (evt) => {
+      const r = svg.getBoundingClientRect();
+      return { x: evt.clientX - r.left, y: evt.clientY - r.top };
+    };
+
+    /**
+     * Roll back an in-progress one-finger operation to its drag-start state
+     * (the same snapshot a finished drag would have committed to history —
+     * here nothing is pushed, the half-drag simply never happened). A pan
+     * restores the view instead. A polygon being drawn has no drag, so its
+     * already-placed points are untouched.
+     */
+    function cancelActiveDrag() {
+      const d = st.drag;
+      if (!d) return;
+      st.drag = null;
+      if (d.kind === "pan" && d.origView) st.view = { ...d.origView };
+      else if (d.before) p.shapes = cloneShapes(d.before);
+      refreshSvgOnly();
+    }
 
     svg.addEventListener("pointerdown", (evt) => {
+      st.pointers.set(evt.pointerId, relPt(evt));
+      if (st.navLock) return; // leftover finger from a pinch — wait for all fingers up
+      if (st.pointers.size === 2) {
+        // Second finger down: whatever the first finger was doing is
+        // cancelled, and the gesture becomes two-finger navigation —
+        // in every tool, no matter what the first finger touched.
+        cancelActiveDrag();
+        const [q1, q2] = [...st.pointers.values()];
+        st.nav = { prev: pinchFromPoints(q1, q2) };
+        try { svg.setPointerCapture(evt.pointerId); } catch { /* capture is best-effort */ }
+        refreshSvgOnly();
+        return;
+      }
+      if (st.pointers.size > 2) return;
       const w = toWorld(evt);
       const dimEl = evt.target.closest?.("[data-dim]");
       if (dimEl && st.tool === "select") {
+        // Tapping a dimension label selects that face and opens its inline
+        // length editor (Measurements panel row + context bar) — no prompt.
         const [sid, ei] = dimEl.dataset.dim.split(":");
         const shape = p.shapes.find((s) => s.id === sid);
         if (!shape) return;
-        const edge = shapeEdges(shape)[Number(ei)];
-        const raw = window.prompt(`Exact length for this edge (ft, or 12' 6")`, edge ? String(Math.round(edge.length * 100) / 100) : "");
-        if (raw == null) return;
-        const len = parseLengthInput(raw);
-        if (!Number.isFinite(len) || len <= 0) return;
-        const idx = p.shapes.indexOf(shape);
-        snapshotBefore();
-        p.shapes[idx] = rescaleShapeEdge(shape, Number(ei), len);
-        st.selectedId = sid; st.selEdge = { shapeId: sid, index: Number(ei) }; st.selVertex = null; persist(); render();
+        st.selectedId = sid;
+        st.selEdge = { shapeId: sid, index: Number(ei) };
+        st.selVertex = null;
+        st.editFace = { shapeId: sid, index: Number(ei) };
+        render();
+        focusFaceInput();
         return;
       }
       // Slice tool: tap near any edge -> drop a vertex at the projected point.
@@ -1251,6 +1457,21 @@ export function mountPlan(viewEl) {
     });
 
     svg.addEventListener("pointermove", (evt) => {
+      if (st.pointers.has(evt.pointerId)) st.pointers.set(evt.pointerId, relPt(evt));
+      if (st.nav) {
+        // Two-finger navigation: pinch zooms around the fingers' midpoint,
+        // moving both fingers pans. One-finger operations stay cancelled.
+        if (st.pointers.size === 2) {
+          const r = svg.getBoundingClientRect();
+          const [q1, q2] = [...st.pointers.values()];
+          const nextPinch = pinchFromPoints(q1, q2);
+          st.view = pinchTransform(st.view, { w: r.width, h: r.height }, st.nav.prev, nextPinch);
+          st.nav.prev = nextPinch;
+          refreshSvgOnly();
+        }
+        return;
+      }
+      if (st.navLock) return;
       if (!st.drag) return;
       const w = toWorld(evt);
       const d = st.drag;
@@ -1325,8 +1546,36 @@ export function mountPlan(viewEl) {
       }
       render();
     };
-    svg.addEventListener("pointerup", endDrag);
-    svg.addEventListener("pointercancel", endDrag);
+    const endPointer = (evt) => {
+      const wasNav = !!st.nav;
+      st.pointers.delete(evt.pointerId);
+      if (wasNav) {
+        // Pinch over. If a finger is still down it must NOT resume whatever
+        // it was doing before the pinch — lock input until all fingers lift.
+        if (st.pointers.size < 2) { st.nav = null; st.navLock = st.pointers.size > 0; }
+        return;
+      }
+      if (st.navLock) {
+        if (st.pointers.size === 0) st.navLock = false;
+        return;
+      }
+      endDrag();
+    };
+    svg.addEventListener("pointerup", endPointer);
+    svg.addEventListener("pointercancel", endPointer);
+
+    // Desktop: mouse wheel zooms, anchored at the cursor.
+    svg.addEventListener("wheel", (evt) => {
+      evt.preventDefault();
+      const before = toWorld(evt);
+      const factor = evt.deltaY < 0 ? 0.9 : 1.1;
+      st.view.widthFt = Math.min(MAX_VIEW_FT, Math.max(MIN_VIEW_FT, st.view.widthFt * factor));
+      refreshSvgOnly(); // apply the new viewBox so toWorld reads the new scale
+      const after = toWorld(evt);
+      st.view.cx += before.x - after.x;
+      st.view.cy += before.y - after.y;
+      refreshSvgOnly();
+    }, { passive: false });
   }
 
   /** Lightweight re-render of just the SVG during drags (avoids rebinding inputs). */
