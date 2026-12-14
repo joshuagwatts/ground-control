@@ -3704,56 +3704,66 @@ body.gc-desktop .hs-map-shell .leaflet-control-zoom {
 .fv-toggle.sel { background: var(--trim); color: #1c1400; font-weight: 700; }
 .fv-set-close { margin-top: .4rem; padding: .9rem; border-radius: .6rem; border: none; background: var(--trim); color: #1c1400; font-weight: 700; font-size: 1rem; }
 
-/* === Plan (floor plan + pitch finder) — v0.2.366 === */
-.plan-wrap{display:flex;flex-direction:column;gap:.6rem}
-.plan-modebar{display:flex;gap:.4rem}
-.plan-modebar button{flex:1;min-height:3rem}
-.plan-tools{display:flex;flex-wrap:wrap;gap:.4rem}
-.plan-tools button{min-height:3rem;padding:.6rem .9rem}
-.plan-zoom{display:flex;gap:.4rem}
-.plan-zoom button{min-width:3.2rem;min-height:3rem;font-size:1.15rem}
-#plan-svg{width:100%;height:52vh;min-height:320px;background:#101012;border:1px solid var(--line);border-radius:var(--radius);touch-action:none}
+/* === Plan (floor plan + pitch finder) — v0.2.371 layout ===
+   Single flow, top to bottom: header row / stats strip / canvas (hero,
+   with Undo/Redo + zoom as floating overlays) / one tool row / ONE
+   context panel that swaps content by selection state. The wrap is a
+   fixed-height flex column: header, stats and tool row stay put, the
+   canvas flexes, and the context panel scrolls internally if its
+   Measurements list runs long. */
+.plan-wrap{display:flex;flex-direction:column;gap:.5rem;height:100%;min-height:0}
+/* Header row: [ Plan | Pitch ] segmented + Plans button */
+.plan-head{flex:none;display:flex;gap:.5rem;align-items:stretch}
+.plan-seg{flex:1.15;display:flex;gap:.18rem;background:var(--inset);border:1px solid var(--line);border-radius:999px;padding:.18rem}
+.plan-seg button{flex:1;min-height:2.6rem;background:transparent;border-color:transparent;padding:.4rem .5rem}
+.plan-plans-btn{flex:1;min-height:2.6rem;padding:.4rem .6rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+/* Plans sheet: plan name / address / save / new / list / copy — only here */
+.plan-sheet{flex:none;max-height:46vh;overflow-y:auto;border:1px solid var(--line);background:var(--panel);border-radius:var(--radius);padding:.7rem .75rem;display:flex;flex-direction:column;gap:.55rem}
+.plan-sheet[hidden]{display:none}
+.plan-sheet h4{margin:.15rem 0 0;font-size:.95rem}
+.plan-sheet-actions{display:flex;flex-wrap:wrap;gap:.4rem}
+.plan-sheet-actions button{min-height:2.8rem;padding:.55rem .9rem}
+/* Stats strip: one slim line, no box */
+.plan-stats{flex:none;font-size:13px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding:0 .1rem}
+.plan-stats strong{color:var(--phos)}
+/* Canvas stage + floating overlays */
+.plan-stage{position:relative;flex:1 1 auto;min-height:220px}
+#plan-svg{width:100%;height:100%;display:block;background:#101012;border:1px solid var(--line);border-radius:var(--radius);touch-action:none}
+.plan-overlay{position:absolute;z-index:3;display:flex;gap:.35rem}
+.plan-overlay button{background:rgba(22,22,24,.85);backdrop-filter:blur(8px);border:1px solid var(--line);min-height:2.7rem;padding:.45rem .8rem;font-size:.92rem}
+.plan-overlay button:disabled{opacity:.4}
+.plan-overlay-history{top:.5rem;left:.5rem}
+.plan-overlay-zoom{right:.5rem;top:50%;transform:translateY(-50%);flex-direction:column}
+.plan-overlay-zoom button{min-width:2.9rem;min-height:2.9rem;font-size:1.1rem;padding:.45rem .5rem}
+/* Tool row: tools only, exactly one row */
+.plan-tools{flex:none;display:flex;gap:.4rem}
+.plan-tools button{flex:1;min-height:3rem;padding:.6rem .4rem}
+/* The one context panel */
+.plan-panel{flex:0 1 auto;max-height:36vh;overflow-y:auto;border:1px solid var(--line);background:var(--panel);border-radius:var(--radius);padding:.6rem .75rem}
+.plan-panel p{margin:.1rem 0}
+.plan-panel .actions{display:flex;flex-wrap:wrap;gap:.4rem;margin-top:.5rem}
+.plan-panel .actions button{min-height:3rem;padding:.6rem .9rem}
+.plan-hint{padding:.15rem 0}
+.plan-notice{color:var(--phos);font-size:13px;margin:0 0 .35rem}
+.plan-del-btn{border-color:#8a3b3b;color:#ff9a9a;font-weight:650;min-height:3rem;padding:.6rem .9rem}
+/* Canvas drawing */
 .plan-grid{stroke:rgba(255,255,255,.07);stroke-width:.05}
 .plan-grid.major{stroke:rgba(255,255,255,.16)}
 .plan-shape{fill:rgba(255,204,0,.14);stroke:var(--phos);stroke-width:.14;cursor:pointer}
 .plan-shape.sel{fill:rgba(255,204,0,.32);stroke:#fff;stroke-width:.18}
 .plan-shape-halo{fill:none;stroke:var(--phos);stroke-width:.6;opacity:.9;pointer-events:none;stroke-linejoin:round}
-.plan-actions-row{display:flex;gap:.4rem}
-.plan-actions-row button{flex:1;min-height:3rem;padding:.6rem .5rem}
-.plan-actions-row button:disabled{opacity:.4}
-.plan-del-btn{border-color:#8a3b3b;color:#ff9a9a;font-weight:650}
-.plan-del-btn:disabled{opacity:.4;color:inherit;border-color:var(--line);font-weight:400}
-.plan-context .plan-del-btn,.plan-sel .plan-del-btn{min-height:3rem;padding:.6rem .9rem}
 .plan-draft{fill:rgba(255,204,0,.10);stroke:var(--phos);stroke-width:.12;stroke-dasharray:.5 .3}
 .plan-dim{fill:#ffe97a;font-size:1.05px;text-anchor:middle;dominant-baseline:middle;cursor:pointer;paint-order:stroke;stroke:#0b0b0d;stroke-width:.28}
+.plan-dim.sel{fill:#fff}
+.plan-dim-hit{fill:transparent;pointer-events:all;cursor:pointer}
 .plan-name{fill:var(--text);font-size:1.15px;font-weight:650;text-anchor:middle;dominant-baseline:middle;pointer-events:none;paint-order:stroke;stroke:#0b0b0d;stroke-width:.25}
 .plan-pt{fill:var(--phos)}
 .plan-handle{fill:#fff;stroke:var(--phos);stroke-width:.12;cursor:nwse-resize}
-.plan-totals{display:flex;flex-wrap:wrap;gap:.5rem 1rem;padding:.6rem .75rem;border:1px solid var(--line);background:var(--panel);border-radius:var(--radius);font-size:13px}
-.plan-totals strong{color:var(--phos)}
-.plan-sel{border:1px solid var(--line);background:var(--panel);padding:.75rem;border-radius:var(--radius)}
-.plan-pitch{display:flex;flex-direction:column;gap:.6rem}
-.plan-big{text-align:center;padding:1rem .5rem;border:1px solid var(--line);background:var(--panel);border-radius:var(--radius)}
-.plan-big-x{font-size:3.4rem;font-weight:750;letter-spacing:-.03em;color:var(--phos);line-height:1}
-.plan-big-x span{font-size:1.4rem;color:var(--muted)}
-.plan-big-sub{font-size:1rem;margin-top:.35rem}
-.plan-class{color:var(--muted);font-size:13px;margin-top:.3rem}
-.plan-slider-lab{display:flex;flex-direction:column;gap:.35rem;font-size:13px;color:var(--muted)}
-.plan-slider-lab input[type=range]{accent-color:var(--phos);min-height:2.6rem}
-.plan-payoff{border:1px solid var(--phos);background:var(--panel);padding:.85rem;border-radius:var(--radius);font-size:1.02rem;line-height:1.5}
-.plan-payoff strong{color:var(--phos)}
-/* --- Plan v2 outline edits: edge / vertex selection, context bar --- */
 .plan-edge-hit{stroke:transparent;fill:none;cursor:grab;pointer-events:stroke}
 .plan-edge-sel{stroke:#fff;stroke-width:.3;fill:none;pointer-events:none;stroke-linecap:round}
 .plan-vtx{fill:#0b0b0d;stroke:#fff;stroke-width:.14;cursor:grab}
 .plan-vtx.sel{fill:var(--phos);stroke:#fff;stroke-width:.18}
-.plan-context{border:1px solid var(--line);background:var(--panel);padding:.65rem .75rem;border-radius:var(--radius)}
-.plan-context .actions{display:flex;flex-wrap:wrap;gap:.4rem;margin-top:.45rem}
-.plan-context .actions button{min-height:3rem;padding:.6rem .9rem}
-.plan-notice{color:var(--phos);font-size:13px;margin:0 0 .35rem}
-/* --- Plan v4: Measurements panel, inline face-length editors, dim hit area --- */
-.plan-dim.sel{fill:#fff}
-.plan-dim-hit{fill:transparent;pointer-events:all;cursor:pointer}
+/* Measurements: every face of the selected shape, inline length editors */
 .plan-faces{margin-top:.6rem;border-top:1px solid var(--line);padding-top:.55rem}
 .plan-faces h4{margin:0 0 .3rem;font-size:.95rem;color:var(--text)}
 .plan-face-row{display:flex;align-items:center;gap:.55rem;min-height:2.75rem;padding:.3rem .45rem;border-top:1px solid var(--line);cursor:pointer}
@@ -3766,4 +3776,14 @@ body.gc-desktop .hs-map-shell .leaflet-control-zoom {
 .plan-face-edit label{font-size:.9rem;color:var(--muted)}
 .plan-face-edit input{flex:1;min-width:6rem;min-height:3rem;padding:.55rem .6rem;font-size:1rem}
 .plan-face-edit button{min-height:3rem;padding:.6rem 1rem}
+/* Pitch mode: same slim system, content scrolls under header/stats */
+.plan-pitch-scroll{flex:1 1 auto;min-height:0;overflow-y:auto}
+.plan-pitch{display:flex;flex-direction:column;gap:.6rem}
+.plan-big{text-align:center;padding:1rem .5rem;border:1px solid var(--line);background:var(--panel);border-radius:var(--radius)}
+.plan-big-x{font-size:3.4rem;font-weight:750;letter-spacing:-.03em;color:var(--phos);line-height:1}
+.plan-big-x span{font-size:1.4rem;color:var(--muted)}
+.plan-big-sub{font-size:1rem;margin-top:.35rem}
+.plan-class{color:var(--muted);font-size:13px;margin-top:.3rem}
+.plan-slider-lab{display:flex;flex-direction:column;gap:.35rem;font-size:13px;color:var(--muted)}
+.plan-slider-lab input[type=range]{accent-color:var(--phos);min-height:2.6rem}
 /* === End Plan === */

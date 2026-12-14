@@ -650,6 +650,7 @@ export function mountPlan(viewEl) {
     el: viewEl,
     store,
     mode: "floor", // "floor" | "pitch"
+    sheetOpen: false, // Plans sheet (name/address/save/list/copy) visibility
     tool: "select", // "select" | "rect" | "polygon" | "slice"
     history: createHistory(100), // shapes-only undo/redo (pitches excluded)
     selectedId: null,
@@ -818,35 +819,94 @@ export function mountPlan(viewEl) {
     return out;
   }
 
-  function totalsHtml() {
+  const fmtStat = (v) => (Math.round(v * 10) / 10).toLocaleString("en-US");
+
+  /**
+   * The one slim stats strip under the header. Floor mode: plan totals on
+   * a single line. Pitch mode: the pitched-area payoff line takes its
+   * place when a saved pitch + plan area make it available.
+   */
+  function statsInner() {
     const p = plan(); if (!p) return "";
     const area = totalArea(p.shapes);
-    const sel = selected();
-    const per = sel ? shapePerimeter(sel) : totalPerimeter(p.shapes);
-    return `<div class="plan-totals">
-      <span><strong>${area.toFixed(1)}</strong> sq ft total</span>
-      <span><strong>${per.toFixed(1)} ft</strong> ${sel ? `perim · ${escHtml(sel.name || "shape")}` : "perimeter"}</span>
-      <span><strong>${p.shapes.length}</strong> shape${p.shapes.length === 1 ? "" : "s"}</span>
+    if (st.mode === "pitch") {
+      const latest = p.pitches[p.pitches.length - 1];
+      if (area > 0 && latest) {
+        const est = pitchedEstimate(area, latest.deg);
+        return `Pitched area <strong>${fmtStat(est.pitchedArea)} sq ft</strong> = <strong>${est.squares.toFixed(2)} squares</strong> · at ${escHtml(latest.label || "latest pitch")}`;
+      }
+      if (area > 0) return `Plan area <strong>${fmtStat(area)} sq ft</strong> · save a pitch reading for pitched area + squares`;
+    }
+    return `Area <strong>${fmtStat(area)} sq ft</strong> · Perimeter <strong>${fmtStat(totalPerimeter(p.shapes))} ft</strong> · <strong>${p.shapes.length}</strong> shape${p.shapes.length === 1 ? "" : "s"}`;
+  }
+
+  function statsHtml() {
+    return `<div class="plan-stats" id="plan-stats">${statsInner()}</div>`;
+  }
+
+  /** Header row: [ Plan | Pitch ] segmented control + the Plans button. */
+  function headerHtml() {
+    const p = plan();
+    return `<div class="plan-head">
+      <div class="plan-seg" role="group" aria-label="Plan or Pitch">
+        <button type="button" data-mode="floor" class="${st.mode === "floor" ? "on" : ""}">Plan</button>
+        <button type="button" data-mode="pitch" class="${st.mode === "pitch" ? "on" : ""}">Pitch</button>
+      </div>
+      <button type="button" id="plan-plans-btn" class="plan-plans-btn" aria-expanded="${st.sheetOpen}">Plans: ${escHtml(p?.name || "Untitled plan")} ${st.sheetOpen ? "▴" : "▾"}</button>
     </div>`;
   }
 
-  /** Contextual action bar: reflects edge / vertex / shape selection state. */
-  function contextHtml() {
-    const p = plan(); if (!p) return `<div id="plan-context"></div>`;
+  /**
+   * The Plans sheet — the ONLY home for plan name, address/job, Save, New,
+   * the saved-plan list, and Copy Summary. Collapsed unless st.sheetOpen.
+   */
+  function sheetHtml() {
+    const p = plan(); if (!p) return "";
+    return `<div class="plan-sheet" id="plan-sheet" ${st.sheetOpen ? "" : "hidden"}>
+      <label class="field"><span>Plan name</span><input id="plan-name" type="text" value="${escHtml(p.name)}"></label>
+      <label class="field"><span>Address / job</span><input id="plan-address" type="text" value="${escHtml(p.address || "")}" placeholder="123 Main St, OKC"></label>
+      <div class="plan-sheet-actions">
+        <button type="button" id="plan-save" class="primary">Save plan</button>
+        <button type="button" id="plan-new">New plan</button>
+        <button type="button" id="plan-copy">Copy summary</button>
+      </div>
+      <h4>Saved plans</h4>
+      ${st.store.plans.map((pl) => `<div class="row"><span>${escHtml(pl.name)}${pl.id === p.id ? " · current" : ""} <span class="muted">${(pl.shapes || []).length} shapes</span></span><span><button type="button" class="tiny" data-loadplan="${pl.id}">Load</button> <button type="button" class="tiny" data-delplan="${pl.id}">Delete</button></span></div>`).join("")}
+    </div>`;
+  }
+
+  /**
+   * THE context panel — the single panel under the tool row. Its content
+   * swaps by state: polygon drawing / corner selected / face selected /
+   * shape selected / nothing selected (one-line hint). Delete shape lives
+   * ONLY here; face-length editing lives ONLY here (Measurements rows +
+   * the face state).
+   */
+  function panelHtml() {
+    const p = plan();
     let inner = "";
     if (st.notice) inner += `<p class="plan-notice">${escHtml(st.notice)}</p>`;
-    const vtxShape = st.selVertex ? p.shapes.find((s) => s.id === st.selVertex.shapeId) : null;
-    const edgeShape = st.selEdge ? p.shapes.find((s) => s.id === st.selEdge.shapeId) : null;
-    if (vtxShape && st.selVertex) {
-      inner += `<p class="muted">Corner ${st.selVertex.index + 1} of ${escHtml(vtxShape.name || "shape")} selected. Drag it to reshape.</p>
+    const vtxShape = p && st.selVertex ? p.shapes.find((s) => s.id === st.selVertex.shapeId) : null;
+    const edgeShape = p && st.selEdge ? p.shapes.find((s) => s.id === st.selEdge.shapeId) : null;
+    const sel = selected();
+    if (st.polyDraft.length) {
+      const n = st.polyDraft.length;
+      inner += `<p class="muted">Drawing outline — <strong>${n} point${n === 1 ? "" : "s"}</strong> placed. Tap the canvas to add points${n >= 3 ? ", or tap the first point to close the shape" : ""}.</p>
+        <div class="actions">
+          ${n >= 3 ? `<button type="button" id="plan-close-poly" class="primary">Close shape</button>` : ""}
+          <button type="button" id="plan-cancel-poly">Cancel</button>
+        </div>`;
+    } else if (vtxShape && st.selVertex) {
+      inner += `<p class="muted"><strong>Corner ${st.selVertex.index + 1}</strong> of ${escHtml(vtxShape.name || "shape")}. Drag it to reshape the outline.</p>
         <div class="actions">
           <button type="button" id="ctx-bevel" class="primary">Bevel…</button>
-          <button type="button" id="ctx-del-vertex">Delete vertex</button>
+          <button type="button" id="ctx-del-vertex">Delete point</button>
+          <button type="button" id="ctx-back">✕ Back</button>
         </div>`;
     } else if (edgeShape && st.selEdge) {
       const e = shapeEdges(edgeShape)[st.selEdge.index];
       const faceNo = st.selEdge.index + 1;
-      inner += `<p class="muted"><strong>Face ${faceNo}</strong> of ${escHtml(edgeShape.name || "shape")} selected — currently <strong>${e ? escHtml(formatFtIn(e.length)) : ""}</strong>. Type a new length and tap Apply (the next face adjusts). Or drag the edge to extend the outline out (drag inward for a notch).</p>
+      inner += `<p class="muted"><strong>Face ${faceNo}</strong> of ${escHtml(edgeShape.name || "shape")} — currently <strong>${e ? escHtml(formatFtIn(e.length)) : ""}</strong>. Type a new length and tap Apply (the next face adjusts). Or drag the edge to extend the outline out (drag inward for a notch).</p>
         <div class="plan-face-edit">
           <label for="ctx-face-len">Face ${faceNo} length (ft)</label>
           <input id="ctx-face-len" type="text" inputmode="decimal" value="${e ? Math.round(e.length * 100) / 100 : ""}" placeholder="${e ? escHtml(formatFtIn(e.length)) : ""}">
@@ -855,25 +915,24 @@ export function mountPlan(viewEl) {
         <div class="actions">
           <button type="button" id="ctx-extrude">Extend edge…</button>
           <button type="button" id="ctx-slice">Slice edge…</button>
+          <button type="button" id="ctx-back">✕ Back</button>
         </div>`;
-    } else if (!selected()) {
-      inner += `<p class="muted">Tap an edge to select it (extend / slice), tap a corner to bevel it. Slice tool: tap anywhere on an edge to drop a new vertex there.</p>`;
-    } else {
-      const sel = selected();
-      inner += `<p><strong>${escHtml(sel.name || "Shape")}</strong> selected · ${shapeArea(sel).toFixed(1)} sq ft · ${shapePerimeter(sel).toFixed(1)} ft around. Tap one of its edges or corners to edit the outline — extend, slice, bevel.</p>
+    } else if (sel) {
+      inner += `<label class="field"><span>Shape name</span><input id="plan-shape-name" type="text" value="${escHtml(sel.name || "")}"></label>
+        <p class="muted">${escHtml(sel.name || "Shape")} · ${sel.type} · ${shapeArea(sel).toFixed(1)} sq ft · ${shapePerimeter(sel).toFixed(1)} ft perimeter. Tap a face below — or an edge or corner on the drawing — to edit the outline.</p>
+        ${facesHtml(sel)}
         <div class="actions">
           <button type="button" class="plan-del-btn" data-del-shape>Delete shape</button>
         </div>`;
+    } else {
+      inner += `<p class="muted plan-hint">Draw a shape, or tap one to select it · 2 fingers zoom/pan</p>`;
     }
-    return `<div id="plan-context" class="plan-context">${inner}</div>`;
+    return `<div class="plan-panel" id="plan-panel">${inner}</div>`;
   }
 
   function pitchHtml() {
     const p = plan(); if (!p) return "";
     const r = pitchReadout(st.angleDeg);
-    const area = totalArea(p.shapes);
-    const latest = p.pitches[p.pitches.length - 1];
-    const est = latest ? pitchedEstimate(area, latest.deg) : null;
     return `
     <div class="plan-pitch">
       <div class="plan-big">
@@ -892,7 +951,6 @@ export function mountPlan(viewEl) {
         <input type="range" id="pitch-slider" min="0" max="60" step="0.5" value="${st.angleDeg}">
       </label>
       <input type="number" id="pitch-num" min="0" max="60" step="0.5" value="${st.angleDeg}" inputmode="decimal">
-      ${area > 0 && est ? `<div class="plan-payoff">Pitched roof area: <strong>${est.pitchedArea.toFixed(1)} sq ft</strong> = <strong>${est.squares.toFixed(2)} squares</strong><br><span class="muted">Plan ${area.toFixed(1)} sq ft × factor ${slopeFactor(latest.deg).toFixed(3)} (${escHtml(latest.label || "latest pitch")})</span></div>` : area > 0 ? `<div class="plan-payoff muted">Save a pitch reading to get pitched area + squares for this ${area.toFixed(1)} sq ft plan.</div>` : ""}
       <h3>Saved pitches</h3>
       ${p.pitches.length ? p.pitches.map((fp, i) => { const fr = pitchReadout(fp.deg); return `<div class="row"><span>${escHtml(fp.label || "Facet")} — ${fr.x12}/12 · ${fr.deg.toFixed(1)}° · ×${fr.slopeFactor.toFixed(3)}</span><button type="button" class="tiny" data-delpitch="${i}">Delete</button></div>`; }).join("") : `<p class="muted">None yet.</p>`}
     </div>`;
@@ -904,56 +962,46 @@ export function mountPlan(viewEl) {
     if (st.mode === "pitch") {
       st.el.innerHTML = `
         <div class="plan-wrap">
-          <div class="plan-modebar">
-            <button type="button" data-mode="floor">Floor Plan</button>
-            <button type="button" data-mode="pitch" class="on">Pitch Finder</button>
-          </div>
+          ${headerHtml()}
+          ${sheetHtml()}
+          ${statsHtml()}
+          <div class="plan-pitch-scroll">
           ${pitchHtml()}
-          <div class="actions"><button type="button" id="plan-copy">Copy summary</button></div>
+          </div>
         </div>`;
       bindPitch();
       bindCommon();
       return;
     }
     const vb = viewBox();
-    const sel = selected();
     st.el.innerHTML = `
     <div class="plan-wrap">
-      <div class="plan-modebar">
-        <button type="button" data-mode="floor" class="on">Floor Plan</button>
-        <button type="button" data-mode="pitch">Pitch Finder</button>
+      ${headerHtml()}
+      ${sheetHtml()}
+      ${statsHtml()}
+      <div class="plan-stage">
+        <svg id="plan-svg" viewBox="${vb.x} ${vb.y} ${vb.w} ${vb.h}" preserveAspectRatio="xMidYMid meet" role="application" aria-label="Floor plan canvas">
+          ${gridSvg(vb)}
+          ${orderedShapes(p).map(shapeSvg).join("")}
+          ${draftSvg()}
+        </svg>
+        <div class="plan-overlay plan-overlay-history">
+          <button type="button" id="plan-undo" ${canUndo(st.history) ? "" : "disabled"}>↩ Undo</button>
+          <button type="button" id="plan-redo" ${canRedo(st.history) ? "" : "disabled"}>↪ Redo</button>
+        </div>
+        <div class="plan-overlay plan-overlay-zoom">
+          <button type="button" id="plan-zoom-in" aria-label="Zoom in">＋</button>
+          <button type="button" id="plan-zoom-out" aria-label="Zoom out">－</button>
+          <button type="button" id="plan-fit">Fit</button>
+        </div>
       </div>
-      <label class="field"><span>Plan name</span><input id="plan-name" type="text" value="${escHtml(p.name)}"></label>
-      <label class="field"><span>Address / job</span><input id="plan-address" type="text" value="${escHtml(p.address || "")}" placeholder="123 Main St, OKC"></label>
       <div class="plan-tools">
         <button type="button" data-tool="select" class="${st.tool === "select" ? "on" : ""}">Select</button>
         <button type="button" data-tool="rect" class="${st.tool === "rect" ? "on" : ""}">Rectangle</button>
         <button type="button" data-tool="polygon" class="${st.tool === "polygon" ? "on" : ""}">Polygon</button>
         <button type="button" data-tool="slice" class="${st.tool === "slice" ? "on" : ""}">Slice</button>
-        ${st.tool === "polygon" && st.polyDraft.length >= 3 ? `<button type="button" id="plan-close-poly" class="primary">Close shape</button>` : ""}
-        ${st.tool === "polygon" && st.polyDraft.length ? `<button type="button" id="plan-cancel-poly">Cancel</button>` : ""}
       </div>
-      <div class="plan-zoom">
-        <button type="button" id="plan-zoom-out" aria-label="Zoom out">−</button>
-        <button type="button" id="plan-zoom-in" aria-label="Zoom in">+</button>
-        <button type="button" id="plan-fit">Fit</button>
-      </div>
-      ${actionsRowHtml()}
-      <svg id="plan-svg" viewBox="${vb.x} ${vb.y} ${vb.w} ${vb.h}" preserveAspectRatio="xMidYMid meet" role="application" aria-label="Floor plan canvas">
-        ${gridSvg(vb)}
-        ${orderedShapes(p).map(shapeSvg).join("")}
-        ${draftSvg()}
-      </svg>
-      ${totalsHtml()}
-      ${contextHtml()}
-      <div id="plan-selwrap">${selWrapHtml()}</div>
-      <div class="actions">
-        <button type="button" id="plan-save" class="primary">Save plan</button>
-        <button type="button" id="plan-new">New plan</button>
-        <button type="button" id="plan-copy">Copy summary</button>
-      </div>
-      <h3>Saved plans</h3>
-      ${st.store.plans.map((pl) => `<div class="row"><span>${escHtml(pl.name)}${pl.id === p.id ? " · current" : ""} <span class="muted">${(pl.shapes || []).length} shapes</span></span><span><button type="button" class="tiny" data-loadplan="${pl.id}">Load</button> <button type="button" class="tiny" data-delplan="${pl.id}">Delete</button></span></div>`).join("")}
+      ${panelHtml()}
     </div>`;
     bindFloor();
     bindCommon();
@@ -963,6 +1011,14 @@ export function mountPlan(viewEl) {
     st.el.querySelectorAll("[data-mode]").forEach((b) => {
       b.onclick = () => { st.mode = b.dataset.mode; st.polyDraft = []; render(); };
     });
+    const plansBtn = st.el.querySelector("#plan-plans-btn");
+    if (plansBtn) plansBtn.onclick = () => { st.sheetOpen = !st.sheetOpen; render(); };
+    bindSheet();
+  }
+
+  /** Bindings for the Plans sheet (name/address/save/new/list/copy). */
+  function bindSheet() {
+    const p = plan(); if (!p) return;
     const copyBtn = st.el.querySelector("#plan-copy");
     if (copyBtn) copyBtn.onclick = async () => {
       const text = buildPlanSummary(plan());
@@ -977,55 +1033,58 @@ export function mountPlan(viewEl) {
       copyBtn.textContent = ok ? "Copied ✓" : "Copy failed — long-press to copy";
       setTimeout(() => render(), 900);
     };
+    const nameEl = st.el.querySelector("#plan-name");
+    if (nameEl) nameEl.onchange = () => { p.name = nameEl.value.trim() || "Untitled plan"; persist(); render(); };
+    const addrEl = st.el.querySelector("#plan-address");
+    if (addrEl) addrEl.onchange = () => { p.address = addrEl.value; persist(); };
+    const saveBtn = st.el.querySelector("#plan-save");
+    if (saveBtn) saveBtn.onclick = () => { persist(); saveBtn.textContent = "Saved ✓"; setTimeout(() => render(), 700); };
+    const newBtn = st.el.querySelector("#plan-new");
+    if (newBtn) newBtn.onclick = () => {
+      const np = emptyPlan(`Plan ${st.store.plans.length + 1}`);
+      st.store.plans.unshift(np); st.store.currentId = np.id; st.selectedId = null; st.selEdge = null; st.selVertex = null; st.polyDraft = [];
+      st.sheetOpen = false;
+      resetHistory(); // undo history is per-plan shapes; switching plans resets it
+      persist(); render();
+    };
+    st.el.querySelectorAll("[data-loadplan]").forEach((b) => {
+      b.onclick = () => { st.store.currentId = b.dataset.loadplan; st.selectedId = null; st.selEdge = null; st.selVertex = null; st.polyDraft = []; st.sheetOpen = false; resetHistory(); persist(); render(); };
+    });
+    st.el.querySelectorAll("[data-delplan]").forEach((b) => {
+      b.onclick = () => {
+        st.store.plans = st.store.plans.filter((pl) => pl.id !== b.dataset.delplan);
+        if (!st.store.plans.length) st.store.plans = [emptyPlan()];
+        if (!st.store.plans.find((pl) => pl.id === st.store.currentId)) st.store.currentId = st.store.plans[0].id;
+        st.selectedId = null; st.selEdge = null; st.selVertex = null; resetHistory(); persist(); render();
+      };
+    });
   }
 
-  /** Re-render only the contextual action bar (keeps an in-progress SVG drag alive). */
-  function refreshContext() {
-    const ctx = st.el.querySelector("#plan-context");
-    if (!ctx) return;
+  /** Re-render only the context panel (keeps an in-progress SVG drag alive). */
+  function refreshPanel() {
+    const panel = st.el.querySelector("#plan-panel");
+    if (!panel) return;
     const tmp = document.createElement("div");
-    tmp.innerHTML = contextHtml();
-    ctx.replaceWith(tmp.firstElementChild);
+    tmp.innerHTML = panelHtml();
+    panel.replaceWith(tmp.firstElementChild);
     bindContext();
+    bindSelPanel();
   }
 
-  /** Editor action row: Undo / Redo / Delete shape — always visible above the canvas. */
-  function actionsRowHtml() {
-    return `<div class="plan-actions-row" id="plan-actions-row">
-      <button type="button" id="plan-undo" ${canUndo(st.history) ? "" : "disabled"}>↩ Undo</button>
-      <button type="button" id="plan-redo" ${canRedo(st.history) ? "" : "disabled"}>↪ Redo</button>
-      <button type="button" class="plan-del-btn" data-del-shape ${st.selectedId ? "" : "disabled"}>Delete shape</button>
-    </div>`;
-  }
-
-  function bindActionsRow() {
+  /** Undo / Redo live as canvas overlays now — bind them once per render. */
+  function bindOverlays() {
     const undoBtn = st.el.querySelector("#plan-undo");
     if (undoBtn) undoBtn.onclick = () => doUndo();
     const redoBtn = st.el.querySelector("#plan-redo");
     if (redoBtn) redoBtn.onclick = () => doRedo();
-    st.el.querySelectorAll("#plan-actions-row [data-del-shape]").forEach((b) => { b.onclick = () => deleteSelectedShape(); });
   }
 
-  /** Re-render just the action row (keeps an in-progress SVG drag alive). */
-  function refreshActions() {
-    const row = st.el.querySelector("#plan-actions-row");
-    if (!row) return;
-    const tmp = document.createElement("div");
-    tmp.innerHTML = actionsRowHtml();
-    row.replaceWith(tmp.firstElementChild);
-    bindActionsRow();
-  }
-
-  /** Selected-shape panel (rename + size + delete), or the how-to hint. */
-  function selWrapHtml() {
-    const sel = selected();
-    if (!sel) return `<p class="muted">Rectangle: drag to draw. Polygon: tap points, then Close. Select: tap a shape to select it, drag to move, drag corners to resize, tap a dimension to set its exact length. Grid snaps to 0.5 ft.</p>`;
-    return `<div class="plan-sel">
-        <label class="field"><span>Shape name</span><input id="plan-shape-name" type="text" value="${escHtml(sel.name || "")}"></label>
-        <p class="muted">${escHtml(sel.name || "Shape")} · ${sel.type} · ${shapeArea(sel).toFixed(1)} sq ft · ${shapePerimeter(sel).toFixed(1)} ft perimeter. Tap a dimension for exact length, an edge to extend/slice, a corner to bevel.</p>
-        <div class="actions"><button type="button" class="plan-del-btn" data-del-shape>Delete shape</button></div>
-        ${facesHtml(sel)}
-      </div>`;
+  /** Refresh just the overlay buttons' disabled state (mid-drag safe). */
+  function refreshOverlays() {
+    const undoBtn = st.el.querySelector("#plan-undo");
+    if (undoBtn) undoBtn.disabled = !canUndo(st.history);
+    const redoBtn = st.el.querySelector("#plan-redo");
+    if (redoBtn) redoBtn.disabled = !canRedo(st.history);
   }
 
   /**
@@ -1102,18 +1161,18 @@ export function mountPlan(viewEl) {
       const s = selected(); if (!s) return;
       if (s.name !== shapeName.value) { snapshotBefore(); s.name = shapeName.value; persist(); render(); }
     };
-    st.el.querySelectorAll("#plan-selwrap [data-del-shape]").forEach((b) => { b.onclick = () => deleteSelectedShape(); });
+    st.el.querySelectorAll("#plan-panel [data-del-shape]").forEach((b) => { b.onclick = () => deleteSelectedShape(); });
     // Measurements panel rows: tap a row to select that face on the canvas,
     // tap its length to open the inline editor, Apply commits one undo step.
     const sel = selected();
-    st.el.querySelectorAll("#plan-selwrap [data-face-row]").forEach((row) => {
+    st.el.querySelectorAll("#plan-panel [data-face-row]").forEach((row) => {
       row.addEventListener("click", (evt) => {
         if (!sel) return;
         if (evt.target.closest("button, input")) return; // buttons/inputs have their own handlers
         selectFace(sel.id, Number(row.dataset.faceRow));
       });
     });
-    st.el.querySelectorAll("#plan-selwrap [data-face-edit]").forEach((b) => {
+    st.el.querySelectorAll("#plan-panel [data-face-edit]").forEach((b) => {
       b.onclick = () => {
         if (!sel) return;
         const idx = Number(b.dataset.faceEdit);
@@ -1122,27 +1181,19 @@ export function mountPlan(viewEl) {
         focusFaceInput();
       };
     });
-    const faceApply = st.el.querySelector("#plan-selwrap [data-face-apply]");
+    const faceApply = st.el.querySelector("#plan-panel [data-face-apply]");
     if (faceApply) faceApply.onclick = () => {
       if (!sel || !st.editFace) return;
-      const inp = st.el.querySelector("#plan-selwrap .plan-face-input");
+      const inp = st.el.querySelector("#plan-panel .plan-face-input");
       applyFaceLength(sel.id, st.editFace.index, inp ? inp.value : "");
     };
-    const faceCancel = st.el.querySelector("#plan-selwrap [data-face-cancel]");
-    if (faceCancel) faceCancel.onclick = () => { st.editFace = null; refreshSelWrap(); refreshContext(); };
-    const faceInput = st.el.querySelector("#plan-selwrap .plan-face-input");
+    const faceCancel = st.el.querySelector("#plan-panel [data-face-cancel]");
+    if (faceCancel) faceCancel.onclick = () => { st.editFace = null; refreshPanel(); };
+    const faceInput = st.el.querySelector("#plan-panel .plan-face-input");
     if (faceInput) faceInput.addEventListener("keydown", (e) => {
       if (e.key === "Enter") { e.preventDefault(); if (sel && st.editFace) applyFaceLength(sel.id, st.editFace.index, faceInput.value); }
-      if (e.key === "Escape") { st.editFace = null; refreshSelWrap(); refreshContext(); }
+      if (e.key === "Escape") { st.editFace = null; refreshPanel(); }
     });
-  }
-
-  /** Re-render just the selected-shape panel (keeps an in-progress SVG drag alive). */
-  function refreshSelWrap() {
-    const wrap = st.el.querySelector("#plan-selwrap");
-    if (!wrap) return;
-    wrap.innerHTML = selWrapHtml();
-    bindSelPanel();
   }
 
   /** Light refresh used on selection changes mid-pointer: canvas + panels,
@@ -1150,9 +1201,8 @@ export function mountPlan(viewEl) {
    *  destroy the SVG element that holds the pointer capture and kill the drag. */
   function refreshSelectionUi() {
     refreshSvgOnly();
-    refreshContext();
-    refreshActions();
-    refreshSelWrap();
+    refreshPanel();
+    refreshOverlays();
   }
 
   function replaceShape(oldShape, newShape) {
@@ -1165,7 +1215,7 @@ export function mountPlan(viewEl) {
 
   function bindContext() {
     const p = plan(); if (!p) return;
-    st.el.querySelectorAll("#plan-context [data-del-shape]").forEach((b) => { b.onclick = () => deleteSelectedShape(); });
+    st.el.querySelectorAll("#plan-panel [data-del-shape]").forEach((b) => { b.onclick = () => deleteSelectedShape(); });
     const bevelBtn = st.el.querySelector("#ctx-bevel");
     if (bevelBtn) bevelBtn.onclick = () => {
       const s = p.shapes.find((x) => x.id === st.selVertex?.shapeId);
@@ -1235,21 +1285,21 @@ export function mountPlan(viewEl) {
     if (ctxLen) ctxLen.addEventListener("keydown", (e) => {
       if (e.key === "Enter") { e.preventDefault(); if (st.selEdge) applyFaceLength(st.selEdge.shapeId, st.selEdge.index, ctxLen.value); }
     });
-  }
-
-  function bindFloor() {
-    const p = plan();
-    const nameEl = st.el.querySelector("#plan-name");
-    if (nameEl) nameEl.onchange = () => { p.name = nameEl.value.trim() || "Untitled plan"; persist(); render(); };
-    const addrEl = st.el.querySelector("#plan-address");
-    if (addrEl) addrEl.onchange = () => { p.address = addrEl.value; persist(); };
-    st.el.querySelectorAll("[data-tool]").forEach((b) => {
-      b.onclick = () => { st.tool = b.dataset.tool; if (st.tool !== "polygon") st.polyDraft = []; render(); };
-    });
+    // Back from a face/corner state to the shape level of the panel.
+    const backBtn = st.el.querySelector("#ctx-back");
+    if (backBtn) backBtn.onclick = () => { st.selEdge = null; st.selVertex = null; st.editFace = null; refreshSelectionUi(); };
+    // Polygon drawing controls live in the panel's drawing state.
     const closeBtn = st.el.querySelector("#plan-close-poly");
     if (closeBtn) closeBtn.onclick = () => finishPolygon();
     const cancelBtn = st.el.querySelector("#plan-cancel-poly");
     if (cancelBtn) cancelBtn.onclick = () => { st.polyDraft = []; render(); };
+  }
+
+  function bindFloor() {
+    const p = plan();
+    st.el.querySelectorAll("[data-tool]").forEach((b) => {
+      b.onclick = () => { st.tool = b.dataset.tool; if (st.tool !== "polygon") st.polyDraft = []; render(); };
+    });
     st.el.querySelector("#plan-zoom-in").onclick = () => { st.view.widthFt = Math.max(10, st.view.widthFt * 0.8); render(); };
     st.el.querySelector("#plan-zoom-out").onclick = () => { st.view.widthFt = Math.min(200, st.view.widthFt * 1.25); render(); };
     st.el.querySelector("#plan-fit").onclick = () => {
@@ -1260,27 +1310,8 @@ export function mountPlan(viewEl) {
       st.view = { cx: (Math.max(...xs) + Math.min(...xs)) / 2, cy: (Math.max(...ys) + Math.min(...ys)) / 2, widthFt: Math.min(200, Math.max(15, w * 1.25, h * 1.6)) };
       render();
     };
-    const saveBtn = st.el.querySelector("#plan-save");
-    if (saveBtn) saveBtn.onclick = () => { persist(); saveBtn.textContent = "Saved ✓"; setTimeout(() => render(), 700); };
-    st.el.querySelector("#plan-new").onclick = () => {
-      const np = emptyPlan(`Plan ${st.store.plans.length + 1}`);
-      st.store.plans.unshift(np); st.store.currentId = np.id; st.selectedId = null; st.selEdge = null; st.selVertex = null; st.polyDraft = [];
-      resetHistory(); // undo history is per-plan shapes; switching plans resets it
-      persist(); render();
-    };
-    st.el.querySelectorAll("[data-loadplan]").forEach((b) => {
-      b.onclick = () => { st.store.currentId = b.dataset.loadplan; st.selectedId = null; st.selEdge = null; st.selVertex = null; st.polyDraft = []; resetHistory(); persist(); render(); };
-    });
-    st.el.querySelectorAll("[data-delplan]").forEach((b) => {
-      b.onclick = () => {
-        st.store.plans = st.store.plans.filter((pl) => pl.id !== b.dataset.delplan);
-        if (!st.store.plans.length) st.store.plans = [emptyPlan()];
-        if (!st.store.plans.find((pl) => pl.id === st.store.currentId)) st.store.currentId = st.store.plans[0].id;
-        st.selectedId = null; st.selEdge = null; st.selVertex = null; resetHistory(); persist(); render();
-      };
-    });
     bindSelPanel();
-    bindActionsRow();
+    bindOverlays();
     bindContext();
 
     const svg = svgEl();
@@ -1584,8 +1615,8 @@ export function mountPlan(viewEl) {
     const p = plan(); const vb = viewBox();
     svg.setAttribute("viewBox", `${vb.x} ${vb.y} ${vb.w} ${vb.h}`);
     svg.innerHTML = `${gridSvg(vb)}${orderedShapes(p).map(shapeSvg).join("")}${draftSvg()}`;
-    const totals = st.el.querySelector(".plan-totals");
-    if (totals) totals.outerHTML = totalsHtml();
+    const stats = st.el.querySelector(".plan-stats");
+    if (stats) stats.innerHTML = statsInner();
   }
 
   function finishPolygon() {
