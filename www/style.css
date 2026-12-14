@@ -3716,7 +3716,14 @@ body.gc-desktop .hs-map-shell .leaflet-control-zoom {
 .plan-grid{stroke:rgba(255,255,255,.07);stroke-width:.05}
 .plan-grid.major{stroke:rgba(255,255,255,.16)}
 .plan-shape{fill:rgba(255,204,0,.14);stroke:var(--phos);stroke-width:.14;cursor:pointer}
-.plan-shape.sel{fill:rgba(255,204,0,.28);stroke-width:.22}
+.plan-shape.sel{fill:rgba(255,204,0,.32);stroke:#fff;stroke-width:.18}
+.plan-shape-halo{fill:none;stroke:var(--phos);stroke-width:.6;opacity:.9;pointer-events:none;stroke-linejoin:round}
+.plan-actions-row{display:flex;gap:.4rem}
+.plan-actions-row button{flex:1;min-height:3rem;padding:.6rem .5rem}
+.plan-actions-row button:disabled{opacity:.4}
+.plan-del-btn{border-color:#8a3b3b;color:#ff9a9a;font-weight:650}
+.plan-del-btn:disabled{opacity:.4;color:inherit;border-color:var(--line);font-weight:400}
+.plan-context .plan-del-btn,.plan-sel .plan-del-btn{min-height:3rem;padding:.6rem .9rem}
 .plan-draft{fill:rgba(255,204,0,.10);stroke:var(--phos);stroke-width:.12;stroke-dasharray:.5 .3}
 .plan-dim{fill:#ffe97a;font-size:1.05px;text-anchor:middle;dominant-baseline:middle;cursor:pointer;paint-order:stroke;stroke:#0b0b0d;stroke-width:.28}
 .plan-name{fill:var(--text);font-size:1.15px;font-weight:650;text-anchor:middle;dominant-baseline:middle;pointer-events:none;paint-order:stroke;stroke:#0b0b0d;stroke-width:.25}

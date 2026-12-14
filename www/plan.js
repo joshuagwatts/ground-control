@@ -354,6 +354,80 @@ export function deleteVertex(shape, vertexIndex) {
   return { ...poly, points: out };
 }
 
+// --- Undo / redo history (pure) ----------------------------------------------
+// History snapshots the floor-plan SHAPES ONLY — pitch readings saved on a
+// plan are not part of undo history. A snapshot (deep clone of the shapes
+// array) is pushed BEFORE a committed edit: one push per finished operation
+// or finished drag, never per pointer move, so a whole drag = one undo step.
+
+export function cloneShapes(shapes) {
+  return JSON.parse(JSON.stringify(shapes || []));
+}
+
+export function createHistory(limit = 100) {
+  const n = Math.floor(Number(limit) || 100);
+  return { past: [], future: [], limit: Math.max(1, n) };
+}
+
+/** Push the pre-edit shapes snapshot; a new edit clears the redo stack. */
+export function pushHistory(h, shapes) {
+  if (!h) return h;
+  h.past.push(cloneShapes(shapes));
+  while (h.past.length > h.limit) h.past.shift();
+  h.future.length = 0;
+  return h;
+}
+
+export function canUndo(h) { return !!h && h.past.length > 0; }
+export function canRedo(h) { return !!h && h.future.length > 0; }
+
+/**
+ * Undo: returns the shapes snapshot to restore, or null when there is
+ * nothing to undo. The current shapes are pushed onto the redo stack.
+ */
+export function undoHistory(h, currentShapes) {
+  if (!canUndo(h)) return null;
+  h.future.push(cloneShapes(currentShapes));
+  return h.past.pop();
+}
+
+/** Redo: returns the shapes snapshot to restore, or null when empty. */
+export function redoHistory(h, currentShapes) {
+  if (!canRedo(h)) return null;
+  h.past.push(cloneShapes(currentShapes));
+  while (h.past.length > h.limit) h.past.shift();
+  return h.future.pop();
+}
+
+// --- Hit testing (pure) --------------------------------------------------------
+
+/** Ray-casting point-in-polygon (points = [{x,y}, ...]). */
+export function pointInPolygon(point, points) {
+  const pts = points || [];
+  if (pts.length < 3 || !point) return false;
+  let inside = false;
+  for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+    const a = pts[i], b = pts[j];
+    if ((a.y > point.y) !== (b.y > point.y)) {
+      const xInt = a.x + ((point.y - a.y) / (b.y - a.y)) * (b.x - a.x);
+      if (point.x < xInt) inside = !inside;
+    }
+  }
+  return inside;
+}
+
+/**
+ * Topmost shape whose filled outline contains `point`, or null. Shapes are
+ * drawn in array order, so the LAST matching shape is the one on top.
+ */
+export function shapeAtPoint(shapes, point) {
+  const list = shapes || [];
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (pointInPolygon(point, shapePoints(list[i]))) return list[i];
+  }
+  return null;
+}
+
 // --- Pitch math ---------------------------------------------------------------
 
 /** Roof pitch X in "X/12" for a slope angle in degrees. */
@@ -509,6 +583,7 @@ function escHtml(s) {
 export function unmountPlan() {
   if (!mounted) return;
   if (mounted.sensorOn) stopSensor(mounted);
+  if (mounted._onKey) document.removeEventListener("keydown", mounted._onKey);
   mounted = null;
 }
 
@@ -526,6 +601,7 @@ export function mountPlan(viewEl) {
     store,
     mode: "floor", // "floor" | "pitch"
     tool: "select", // "select" | "rect" | "polygon" | "slice"
+    history: createHistory(100), // shapes-only undo/redo (pitches excluded)
     selectedId: null,
     selEdge: null, // { shapeId, index } — selected edge (extend/slice/length)
     selVertex: null, // { shapeId, index } — selected corner (bevel/delete)
@@ -543,6 +619,42 @@ export function mountPlan(viewEl) {
   const plan = () => st.store.plans.find((p) => p.id === st.store.currentId) || st.store.plans[0];
   const persist = () => { const p = plan(); if (p) p.updatedAt = Date.now(); saveStore(st.store); };
   const selected = () => (plan()?.shapes || []).find((s) => s.id === st.selectedId) || null;
+
+  // -- undo / redo -------------------------------------------------------------
+  // Snapshot the shapes BEFORE each committed edit (one per finished op or
+  // finished drag — drags pass their drag-start snapshot in at pointer-up).
+  const snapshotBefore = () => pushHistory(st.history, plan()?.shapes || []);
+  const resetHistory = () => { st.history = createHistory(100); };
+  function afterHistoryRestore() {
+    const p = plan(); if (!p) return;
+    // Keep the shape selection if that shape still exists; edge/corner
+    // selection never survives a restore (indices may mean something else).
+    if (st.selectedId && !p.shapes.find((s) => s.id === st.selectedId)) st.selectedId = null;
+    st.selEdge = null; st.selVertex = null; st.polyDraft = [];
+    persist(); render();
+  }
+  function doUndo() {
+    const p = plan(); if (!p) return;
+    const prev = undoHistory(st.history, p.shapes);
+    if (prev === null) return;
+    p.shapes = prev;
+    afterHistoryRestore();
+  }
+  function doRedo() {
+    const p = plan(); if (!p) return;
+    const next = redoHistory(st.history, p.shapes);
+    if (next === null) return;
+    p.shapes = next;
+    afterHistoryRestore();
+  }
+  function deleteSelectedShape() {
+    const p = plan(); if (!p || !st.selectedId) return;
+    snapshotBefore(); // delete is undoable — no confirm dialog needed
+    p.shapes = p.shapes.filter((s) => s.id !== st.selectedId);
+    st.selectedId = null; st.selEdge = null; st.selVertex = null;
+    st.notice = "Shape deleted — Undo brings it back.";
+    persist(); render();
+  }
 
   // -- coordinate helpers ----------------------------------------------------
   function svgEl() { return st.el.querySelector("#plan-svg"); }
@@ -574,12 +686,24 @@ export function mountPlan(viewEl) {
     return out;
   }
 
+  /** Shapes in draw order, with the selected shape last (raised on top). */
+  function orderedShapes(p) {
+    const list = [...(p?.shapes || [])];
+    list.sort((a, b) => (a.id === st.selectedId ? 1 : 0) - (b.id === st.selectedId ? 1 : 0));
+    return list;
+  }
+
   function shapeSvg(s) {
     const pts = shapePoints(s);
     if (pts.length < 2) return "";
     const isSel = s.id === st.selectedId;
     const ptsAttr = pts.map((p) => `${p.x},${p.y}`).join(" ");
-    let out = `<polygon class="plan-shape${isSel ? " sel" : ""}" data-shape="${s.id}" points="${ptsAttr}"/>`;
+    let out = "";
+    // Selected shape gets a thick bright halo under its fill so the
+    // selection is unmistakable at a glance (the shape is also drawn last,
+    // on top of any overlapping shapes — see orderedShapes()).
+    if (isSel) out += `<polygon class="plan-shape-halo" points="${ptsAttr}"/>`;
+    out += `<polygon class="plan-shape${isSel ? " sel" : ""}" data-shape="${s.id}" points="${ptsAttr}"/>`;
     // dimension labels per edge (offset slightly outward from centroid)
     const cx = pts.reduce((n, p) => n + p.x, 0) / pts.length;
     const cy = pts.reduce((n, p) => n + p.y, 0) / pts.length;
@@ -669,7 +793,11 @@ export function mountPlan(viewEl) {
     } else if (!selected()) {
       inner += `<p class="muted">Tap an edge to select it (extend / slice), tap a corner to bevel it. Slice tool: tap anywhere on an edge to drop a new vertex there.</p>`;
     } else {
-      inner += `<p class="muted">Shape selected. Tap one of its edges or corners to edit the outline — extend, slice, bevel.</p>`;
+      const sel = selected();
+      inner += `<p><strong>${escHtml(sel.name || "Shape")}</strong> selected · ${shapeArea(sel).toFixed(1)} sq ft · ${shapePerimeter(sel).toFixed(1)} ft around. Tap one of its edges or corners to edit the outline — extend, slice, bevel.</p>
+        <div class="actions">
+          <button type="button" class="plan-del-btn" data-del-shape>Delete shape</button>
+        </div>`;
     }
     return `<div id="plan-context" class="plan-context">${inner}</div>`;
   }
@@ -744,18 +872,15 @@ export function mountPlan(viewEl) {
         <button type="button" id="plan-zoom-in" aria-label="Zoom in">+</button>
         <button type="button" id="plan-fit">Fit</button>
       </div>
+      ${actionsRowHtml()}
       <svg id="plan-svg" viewBox="${vb.x} ${vb.y} ${vb.w} ${vb.h}" preserveAspectRatio="xMidYMid meet" role="application" aria-label="Floor plan canvas">
         ${gridSvg(vb)}
-        ${p.shapes.map(shapeSvg).join("")}
+        ${orderedShapes(p).map(shapeSvg).join("")}
         ${draftSvg()}
       </svg>
       ${totalsHtml()}
       ${contextHtml()}
-      ${sel ? `<div class="plan-sel">
-          <label class="field"><span>Shape name</span><input id="plan-shape-name" type="text" value="${escHtml(sel.name || "")}"></label>
-          <p class="muted">${sel.type} · ${shapeArea(sel).toFixed(1)} sq ft · ${shapePerimeter(sel).toFixed(1)} ft perimeter. Tap a dimension for exact length, an edge to extend/slice, a corner to bevel.</p>
-          <div class="actions"><button type="button" id="plan-del-shape">Delete shape</button></div>
-        </div>` : `<p class="muted">Rectangle: drag to draw. Polygon: tap points, then Close. Select: drag to move, drag corners to resize, tap a dimension to set its exact length. Grid snaps to 0.5 ft.</p>`}
+      <div id="plan-selwrap">${selWrapHtml()}</div>
       <div class="actions">
         <button type="button" id="plan-save" class="primary">Save plan</button>
         <button type="button" id="plan-new">New plan</button>
@@ -798,6 +923,71 @@ export function mountPlan(viewEl) {
     bindContext();
   }
 
+  /** Editor action row: Undo / Redo / Delete shape — always visible above the canvas. */
+  function actionsRowHtml() {
+    return `<div class="plan-actions-row" id="plan-actions-row">
+      <button type="button" id="plan-undo" ${canUndo(st.history) ? "" : "disabled"}>↩ Undo</button>
+      <button type="button" id="plan-redo" ${canRedo(st.history) ? "" : "disabled"}>↪ Redo</button>
+      <button type="button" class="plan-del-btn" data-del-shape ${st.selectedId ? "" : "disabled"}>Delete shape</button>
+    </div>`;
+  }
+
+  function bindActionsRow() {
+    const undoBtn = st.el.querySelector("#plan-undo");
+    if (undoBtn) undoBtn.onclick = () => doUndo();
+    const redoBtn = st.el.querySelector("#plan-redo");
+    if (redoBtn) redoBtn.onclick = () => doRedo();
+    st.el.querySelectorAll("#plan-actions-row [data-del-shape]").forEach((b) => { b.onclick = () => deleteSelectedShape(); });
+  }
+
+  /** Re-render just the action row (keeps an in-progress SVG drag alive). */
+  function refreshActions() {
+    const row = st.el.querySelector("#plan-actions-row");
+    if (!row) return;
+    const tmp = document.createElement("div");
+    tmp.innerHTML = actionsRowHtml();
+    row.replaceWith(tmp.firstElementChild);
+    bindActionsRow();
+  }
+
+  /** Selected-shape panel (rename + size + delete), or the how-to hint. */
+  function selWrapHtml() {
+    const sel = selected();
+    if (!sel) return `<p class="muted">Rectangle: drag to draw. Polygon: tap points, then Close. Select: tap a shape to select it, drag to move, drag corners to resize, tap a dimension to set its exact length. Grid snaps to 0.5 ft.</p>`;
+    return `<div class="plan-sel">
+        <label class="field"><span>Shape name</span><input id="plan-shape-name" type="text" value="${escHtml(sel.name || "")}"></label>
+        <p class="muted">${escHtml(sel.name || "Shape")} · ${sel.type} · ${shapeArea(sel).toFixed(1)} sq ft · ${shapePerimeter(sel).toFixed(1)} ft perimeter. Tap a dimension for exact length, an edge to extend/slice, a corner to bevel.</p>
+        <div class="actions"><button type="button" class="plan-del-btn" data-del-shape>Delete shape</button></div>
+      </div>`;
+  }
+
+  function bindSelPanel() {
+    const shapeName = st.el.querySelector("#plan-shape-name");
+    if (shapeName) shapeName.onchange = () => {
+      const s = selected(); if (!s) return;
+      if (s.name !== shapeName.value) { snapshotBefore(); s.name = shapeName.value; persist(); render(); }
+    };
+    st.el.querySelectorAll("#plan-selwrap [data-del-shape]").forEach((b) => { b.onclick = () => deleteSelectedShape(); });
+  }
+
+  /** Re-render just the selected-shape panel (keeps an in-progress SVG drag alive). */
+  function refreshSelWrap() {
+    const wrap = st.el.querySelector("#plan-selwrap");
+    if (!wrap) return;
+    wrap.innerHTML = selWrapHtml();
+    bindSelPanel();
+  }
+
+  /** Light refresh used on selection changes mid-pointer: canvas + panels,
+   *  but NOT a full render — a full innerHTML rebuild on pointerdown would
+   *  destroy the SVG element that holds the pointer capture and kill the drag. */
+  function refreshSelectionUi() {
+    refreshSvgOnly();
+    refreshContext();
+    refreshActions();
+    refreshSelWrap();
+  }
+
   function replaceShape(oldShape, newShape) {
     const p = plan();
     let idx = p.shapes.indexOf(oldShape);
@@ -808,6 +998,7 @@ export function mountPlan(viewEl) {
 
   function bindContext() {
     const p = plan(); if (!p) return;
+    st.el.querySelectorAll("#plan-context [data-del-shape]").forEach((b) => { b.onclick = () => deleteSelectedShape(); });
     const bevelBtn = st.el.querySelector("#ctx-bevel");
     if (bevelBtn) bevelBtn.onclick = () => {
       const s = p.shapes.find((x) => x.id === st.selVertex?.shapeId);
@@ -818,6 +1009,7 @@ export function mountPlan(viewEl) {
       if (!Number.isFinite(d) || d <= 0) return;
       const poly = rectToPolygon(s);
       const eff = effectiveBevelDistance(poly.points, st.selVertex.index, d);
+      snapshotBefore();
       replaceShape(s, bevelCorner(s, st.selVertex.index, d));
       st.selVertex = { shapeId: s.id, index: st.selVertex.index }; // first chamfer point keeps the index
       st.notice = eff < d ? `Bevel clamped to ${Math.round(eff * 100) / 100} ft (half the shorter adjacent edge).` : `Corner beveled at ${eff} ft.`;
@@ -828,6 +1020,7 @@ export function mountPlan(viewEl) {
       const s = p.shapes.find((x) => x.id === st.selVertex?.shapeId);
       if (!s || !st.selVertex) return;
       if (shapePoints(s).length <= 3) { st.notice = "A shape needs at least 3 corners."; render(); return; }
+      snapshotBefore();
       replaceShape(s, deleteVertex(s, st.selVertex.index));
       st.selVertex = null;
       st.notice = "Vertex deleted.";
@@ -841,6 +1034,7 @@ export function mountPlan(viewEl) {
       if (raw == null) return;
       const d = parseLengthInput(raw);
       if (!Number.isFinite(d) || d === 0) return;
+      snapshotBefore();
       replaceShape(s, extrudeEdge(s, st.selEdge.index, snapFt(d)));
       st.notice = `Edge extended ${snapFt(d)} ft. The new outline edges have their own dimensions now.`;
       persist(); render();
@@ -855,6 +1049,7 @@ export function mountPlan(viewEl) {
       const d = parseLengthInput(raw);
       if (!Number.isFinite(d) || d <= 0) return;
       const newIdx = st.selEdge.index + 1;
+      snapshotBefore();
       replaceShape(s, sliceEdge(s, st.selEdge.index, d));
       st.selEdge = null;
       st.selVertex = { shapeId: s.id, index: newIdx };
@@ -870,6 +1065,7 @@ export function mountPlan(viewEl) {
       if (raw == null) return;
       const len = parseLengthInput(raw);
       if (!Number.isFinite(len) || len <= 0) return;
+      snapshotBefore();
       replaceShape(s, rescaleShapeEdge(s, st.selEdge.index, len));
       persist(); render();
     };
@@ -902,27 +1098,23 @@ export function mountPlan(viewEl) {
     if (saveBtn) saveBtn.onclick = () => { persist(); saveBtn.textContent = "Saved ✓"; setTimeout(() => render(), 700); };
     st.el.querySelector("#plan-new").onclick = () => {
       const np = emptyPlan(`Plan ${st.store.plans.length + 1}`);
-      st.store.plans.unshift(np); st.store.currentId = np.id; st.selectedId = null; st.polyDraft = [];
+      st.store.plans.unshift(np); st.store.currentId = np.id; st.selectedId = null; st.selEdge = null; st.selVertex = null; st.polyDraft = [];
+      resetHistory(); // undo history is per-plan shapes; switching plans resets it
       persist(); render();
     };
     st.el.querySelectorAll("[data-loadplan]").forEach((b) => {
-      b.onclick = () => { st.store.currentId = b.dataset.loadplan; st.selectedId = null; st.polyDraft = []; persist(); render(); };
+      b.onclick = () => { st.store.currentId = b.dataset.loadplan; st.selectedId = null; st.selEdge = null; st.selVertex = null; st.polyDraft = []; resetHistory(); persist(); render(); };
     });
     st.el.querySelectorAll("[data-delplan]").forEach((b) => {
       b.onclick = () => {
         st.store.plans = st.store.plans.filter((pl) => pl.id !== b.dataset.delplan);
         if (!st.store.plans.length) st.store.plans = [emptyPlan()];
         if (!st.store.plans.find((pl) => pl.id === st.store.currentId)) st.store.currentId = st.store.plans[0].id;
-        st.selectedId = null; persist(); render();
+        st.selectedId = null; st.selEdge = null; st.selVertex = null; resetHistory(); persist(); render();
       };
     });
-    const shapeName = st.el.querySelector("#plan-shape-name");
-    if (shapeName) shapeName.onchange = () => { const s = selected(); if (s) { s.name = shapeName.value; persist(); render(); } };
-    const delShape = st.el.querySelector("#plan-del-shape");
-    if (delShape) delShape.onclick = () => {
-      p.shapes = p.shapes.filter((s) => s.id !== st.selectedId);
-      st.selectedId = null; st.selEdge = null; st.selVertex = null; persist(); render();
-    };
+    bindSelPanel();
+    bindActionsRow();
     bindContext();
 
     const svg = svgEl();
@@ -942,6 +1134,7 @@ export function mountPlan(viewEl) {
         const len = parseLengthInput(raw);
         if (!Number.isFinite(len) || len <= 0) return;
         const idx = p.shapes.indexOf(shape);
+        snapshotBefore();
         p.shapes[idx] = rescaleShapeEdge(shape, Number(ei), len);
         st.selectedId = sid; st.selEdge = { shapeId: sid, index: Number(ei) }; st.selVertex = null; persist(); render();
         return;
@@ -958,6 +1151,7 @@ export function mountPlan(viewEl) {
         if (best && best.proj.dist <= Math.max(1, st.view.widthFt * 0.03)) {
           const distFromA = snapFt(best.proj.distFromA);
           const newShape = sliceEdge(best.s, best.e.index, distFromA);
+          snapshotBefore();
           replaceShape(best.s, newShape);
           st.selectedId = best.s.id;
           st.selEdge = null;
@@ -979,9 +1173,9 @@ export function mountPlan(viewEl) {
           st.selectedId = sid;
           st.selVertex = { shapeId: sid, index: Number(vi) };
           st.selEdge = null;
-          st.drag = { kind: "vertex", shapeId: sid, index: Number(vi) };
+          st.drag = { kind: "vertex", shapeId: sid, index: Number(vi), before: cloneShapes(p.shapes) };
           svg.setPointerCapture(evt.pointerId);
-          refreshSvgOnly(); refreshContext();
+          refreshSelectionUi();
         }
         return;
       }
@@ -997,9 +1191,9 @@ export function mountPlan(viewEl) {
           st.selEdge = { shapeId: sid, index: Number(ei) };
           st.selVertex = null;
           const poly = rectToPolygon(s);
-          st.drag = { kind: "extrude", shapeId: sid, index: Number(ei), orig: poly, normal: edgeOutwardNormal(poly.points, Number(ei)), a: poly.points[Number(ei)], moved: false };
+          st.drag = { kind: "extrude", shapeId: sid, index: Number(ei), orig: poly, normal: edgeOutwardNormal(poly.points, Number(ei)), a: poly.points[Number(ei)], moved: false, before: cloneShapes(p.shapes) };
           svg.setPointerCapture(evt.pointerId);
-          refreshSvgOnly(); refreshContext();
+          refreshSelectionUi();
         }
         return;
       }
@@ -1007,7 +1201,7 @@ export function mountPlan(viewEl) {
       if (handleEl && st.tool === "select") {
         const s = selected();
         if (s?.type === "rect") {
-          st.drag = { kind: "resize", handle: Number(handleEl.dataset.handle), startRect: { ...s } };
+          st.drag = { kind: "resize", handle: Number(handleEl.dataset.handle), startRect: { ...s }, before: cloneShapes(p.shapes) };
           svg.setPointerCapture(evt.pointerId);
         }
         return;
@@ -1028,21 +1222,31 @@ export function mountPlan(viewEl) {
         render();
         return;
       }
-      // select tool
+      // Select tool: element hit first, geometric hit as fallback — a tap
+      // that lands on a label or a covered fill still selects the shape whose
+      // outline contains the point. The selected shape is drawn on top, so
+      // it wins overlaps.
+      let hitShape = null;
       const shapeEl = evt.target.closest?.("[data-shape]");
-      if (shapeEl) {
-        const s = p.shapes.find((x) => x.id === shapeEl.dataset.shape);
-        if (s) {
-          st.selectedId = s.id;
-          st.selEdge = null; st.selVertex = null;
-          st.drag = { kind: "move", shapeId: s.id, start: w, orig: JSON.parse(JSON.stringify(s)) };
-          svg.setPointerCapture(evt.pointerId);
-          render();
-        }
+      if (shapeEl) hitShape = p.shapes.find((x) => x.id === shapeEl.dataset.shape) || null;
+      if (!hitShape) {
+        const sel = selected();
+        if (sel && pointInPolygon(w, shapePoints(sel))) hitShape = sel;
+        else hitShape = shapeAtPoint(p.shapes, w);
+      }
+      if (hitShape) {
+        st.selectedId = hitShape.id;
+        st.selEdge = null; st.selVertex = null;
+        st.drag = { kind: "move", shapeId: hitShape.id, start: w, orig: JSON.parse(JSON.stringify(hitShape)), before: cloneShapes(p.shapes) };
+        svg.setPointerCapture(evt.pointerId);
+        // Light refresh only: a full render() here would rebuild innerHTML,
+        // destroy the SVG holding the pointer capture, and kill the drag.
+        refreshSelectionUi();
       } else {
         st.selectedId = null; st.selEdge = null; st.selVertex = null;
         st.drag = { kind: "pan", start: w, origView: { ...st.view } };
         svg.setPointerCapture(evt.pointerId);
+        refreshSelectionUi();
       }
     });
 
@@ -1105,11 +1309,20 @@ export function mountPlan(viewEl) {
       if (d.kind === "rect" && d.cur) {
         const wdt = Math.abs(d.cur.x - d.start.x), hgt = Math.abs(d.cur.y - d.start.y);
         if (wdt >= 0.5 && hgt >= 0.5) {
+          snapshotBefore();
           const shape = { id: uidLocal(), type: "rect", name: `Room ${p.shapes.length + 1}`, x: Math.min(d.start.x, d.cur.x), y: Math.min(d.start.y, d.cur.y), w: wdt, h: hgt };
-          p.shapes.push(shape); st.selectedId = shape.id; persist();
+          p.shapes.push(shape);
+          st.selectedId = shape.id; // new shapes are auto-selected on creation
+          st.tool = "select"; // back to Select so the next tap selects, not draws again
+          persist();
         }
       }
-      if (d.kind === "move" || d.kind === "resize" || d.kind === "vertex" || d.kind === "extrude") persist();
+      if (d.kind === "move" || d.kind === "resize" || d.kind === "vertex" || d.kind === "extrude") {
+        // One undo step per drag: push the drag-start snapshot, and only
+        // when the drag actually changed the shapes.
+        if (d.before && JSON.stringify(d.before) !== JSON.stringify(p.shapes)) pushHistory(st.history, d.before);
+        persist();
+      }
       render();
     };
     svg.addEventListener("pointerup", endDrag);
@@ -1121,7 +1334,7 @@ export function mountPlan(viewEl) {
     const svg = svgEl(); if (!svg) return;
     const p = plan(); const vb = viewBox();
     svg.setAttribute("viewBox", `${vb.x} ${vb.y} ${vb.w} ${vb.h}`);
-    svg.innerHTML = `${gridSvg(vb)}${p.shapes.map(shapeSvg).join("")}${draftSvg()}`;
+    svg.innerHTML = `${gridSvg(vb)}${orderedShapes(p).map(shapeSvg).join("")}${draftSvg()}`;
     const totals = st.el.querySelector(".plan-totals");
     if (totals) totals.outerHTML = totalsHtml();
   }
@@ -1129,9 +1342,11 @@ export function mountPlan(viewEl) {
   function finishPolygon() {
     const p = plan();
     if (st.polyDraft.length < 3) return;
+    snapshotBefore();
     const shape = { id: uidLocal(), type: "polygon", name: `Footprint ${p.shapes.length + 1}`, points: st.polyDraft.map((pt) => ({ ...pt })) };
     p.shapes.push(shape);
-    st.selectedId = shape.id;
+    st.selectedId = shape.id; // auto-selected on creation
+    st.tool = "select";
     st.polyDraft = [];
     persist(); render();
   }
@@ -1196,6 +1411,19 @@ export function mountPlan(viewEl) {
       b.onclick = () => { p.pitches.splice(Number(b.dataset.delpitch), 1); persist(); render(); };
     });
   }
+
+  // Keyboard: Ctrl/Cmd+Z undo, Ctrl/Cmd+Shift+Z / Ctrl+Y redo,
+  // Delete/Backspace deletes the selected shape. Never while typing.
+  st._onKey = (e) => {
+    if (mounted !== st || st.mode !== "floor") return;
+    const t = e.target;
+    if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable)) return;
+    const mod = e.ctrlKey || e.metaKey;
+    if (mod && (e.key === "z" || e.key === "Z")) { e.preventDefault(); if (e.shiftKey) doRedo(); else doUndo(); return; }
+    if (mod && (e.key === "y" || e.key === "Y")) { e.preventDefault(); doRedo(); return; }
+    if ((e.key === "Delete" || e.key === "Backspace") && st.selectedId) { e.preventDefault(); deleteSelectedShape(); }
+  };
+  document.addEventListener("keydown", st._onKey);
 
   persist();
   render();

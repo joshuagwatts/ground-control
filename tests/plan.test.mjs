@@ -7,6 +7,8 @@ import {
   bevelCorner, effectiveBevelDistance, deleteVertex,
   degToPitchX, pitchXToDeg, slopeFactor, roundPitchHalf, classifyPitch,
   pitchReadout, pitchedEstimate, tiltFromOrientation, buildPlanSummary,
+  cloneShapes, createHistory, pushHistory, canUndo, canRedo, undoHistory, redoHistory,
+  pointInPolygon, shapeAtPoint,
 } from "../www/plan.js";
 
 function assert(cond, msg) { if (!cond) throw new Error(msg); }
@@ -153,5 +155,95 @@ assert(near(totalArea(v1.shapes), 225), "v1 plan area preserved");
 assert(normalizeShape({ type: "polygon", points: [{ x: 0, y: 0 }] }) === null, "degenerate shape rejected");
 const proj = projectPointOnEdge({ x: 0, y: 0 }, { x: 10, y: 0 }, { x: 4, y: 7 });
 assert(near(proj.distFromA, 4) && near(proj.dist, 7), "projection helper");
+
+// --- v3 selection hit-testing ---------------------------------------------------
+// point in polygon: inside / outside a square
+assert(pointInPolygon({ x: 5, y: 5 }, square.points) === true, "hit: center of square inside");
+assert(pointInPolygon({ x: 15, y: 5 }, square.points) === false, "hit: outside square");
+assert(pointInPolygon({ x: -1, y: -1 }, square.points) === false, "hit: corner outside");
+// concave L-shape: point in the notch is outside, point in an arm is inside
+const lShape = [{x:0,y:0},{x:10,y:0},{x:10,y:4},{x:4,y:4},{x:4,y:10},{x:0,y:10}];
+assert(pointInPolygon({ x: 7, y: 7 }, lShape) === false, "hit: L notch is outside");
+assert(pointInPolygon({ x: 2, y: 7 }, lShape) === true, "hit: L arm is inside");
+assert(pointInPolygon({ x: 7, y: 2 }, lShape) === true, "hit: L base is inside");
+// shapeAtPoint: rect support, topmost (last-drawn) wins on overlap, miss = null
+const overlap = { id: "ov", type: "rect", name: "Overlap", x: 5, y: 5, w: 10, h: 10 };
+assert(shapeAtPoint([square, overlap], { x: 7, y: 7 })?.id === "ov", "hit: topmost shape wins overlap");
+assert(shapeAtPoint([square, overlap], { x: 2, y: 2 })?.id === "p1", "hit: uncovered part selects shape below");
+assert(shapeAtPoint([square], { x: 50, y: 50 }) === null, "hit: empty space -> null");
+assert(shapeAtPoint([], { x: 0, y: 0 }) === null, "hit: no shapes -> null");
+
+// --- v3 undo / redo history -------------------------------------------------------
+// round-trip: push A, edit to B, undo -> A, redo -> B
+{
+  const h = createHistory();
+  const a = [rect];
+  const b = [rect, square];
+  assert(!canUndo(h) && !canRedo(h), "history starts empty");
+  assert(undoHistory(h, b) === null && redoHistory(h, a) === null, "empty undo/redo return null");
+  pushHistory(h, a); // snapshot BEFORE the edit that produced b
+  assert(canUndo(h) && !canRedo(h), "after push: undoable, not redoable");
+  const restored = undoHistory(h, b);
+  assert(JSON.stringify(restored) === JSON.stringify(a), "undo restores the pre-edit shapes");
+  assert(canRedo(h), "after undo: redoable");
+  const redone = redoHistory(h, restored);
+  assert(JSON.stringify(redone) === JSON.stringify(b), "redo restores the edited shapes");
+  assert(canUndo(h) && !canRedo(h), "after redo: undoable again, redo empty");
+}
+// snapshots are deep clones: mutating live shapes after a push must not leak in
+{
+  const h = createHistory();
+  const live = [{ id: "m", type: "rect", name: "M", x: 0, y: 0, w: 4, h: 4 }];
+  pushHistory(h, live);
+  live[0].w = 99;
+  const restored = undoHistory(h, live);
+  assert(restored[0].w === 4, "history snapshot is a deep clone, not a reference");
+  assert(restored !== live && restored[0] !== live[0], "cloneShapes returns fresh objects");
+}
+// a new edit clears the redo stack
+{
+  const h = createHistory();
+  pushHistory(h, [rect]);
+  const back = undoHistory(h, [rect, square]);
+  assert(canRedo(h), "redo available before new edit");
+  pushHistory(h, back); // a fresh edit happens from the undone state
+  assert(!canRedo(h), "new edit clears the redo stack");
+}
+// cap enforced at 100 (and at a custom limit): oldest steps drop off
+{
+  const h = createHistory();
+  for (let i = 0; i < 105; i++) pushHistory(h, [{ id: `s${i}`, type: "rect", name: "", x: i, y: 0, w: 1, h: 1 }]);
+  assert(h.past.length === 100, `history cap 100 -> ${h.past.length}`);
+  assert(h.past[0][0].id === "s5", "oldest snapshots dropped past the cap");
+  const h3 = createHistory(3);
+  for (let i = 0; i < 6; i++) pushHistory(h3, []);
+  assert(h3.past.length === 3, "custom history cap respected");
+}
+// delete-then-undo restores the exact shape
+{
+  const h = createHistory();
+  const before = [rect, square];
+  pushHistory(h, before); // snapshot taken before the delete commits
+  const afterDelete = before.filter((s) => s.id !== "p1");
+  assert(afterDelete.length === 1, "delete removed the shape");
+  const restored = undoHistory(h, afterDelete);
+  assert(JSON.stringify(restored) === JSON.stringify(before), "undo after delete restores both shapes exactly");
+  const restoredSquare = restored.find((s) => s.id === "p1");
+  assert(restoredSquare && near(shapeArea(restoredSquare), 100), "restored shape is intact");
+}
+// drag-commit pattern: ONE snapshot per drag (taken at drag start), no matter
+// how many pointer-move mutations happen in between -> exactly one undo step
+{
+  const h = createHistory();
+  const startShapes = [{ id: "d1", type: "polygon", name: "D", points: [{x:0,y:0},{x:10,y:0},{x:10,y:10},{x:0,y:10}] }];
+  const dragBefore = cloneShapes(startShapes); // captured at pointer-down
+  const liveShapes = cloneShapes(startShapes);
+  for (let i = 1; i <= 20; i++) liveShapes[0].points = liveShapes[0].points.map((pt) => ({ x: pt.x + i * 0.5, y: pt.y })); // 20 moves
+  pushHistory(h, dragBefore); // single commit at pointer-up
+  assert(h.past.length === 1, "one drag = one history step, not one per move");
+  const restored = undoHistory(h, liveShapes);
+  assert(JSON.stringify(restored) === JSON.stringify(startShapes), "one undo returns to the drag-start shapes");
+  assert(!canUndo(h), "no leftover steps from individual moves");
+}
 
 console.log("plan.test.mjs ok");
