@@ -156,8 +156,11 @@ export function rescaleShapeEdge(shape, edgeIndex, newLen) {
   return { ...shape, points: pts };
 }
 
-// --- CAD-style polygon editing (v2) -----------------------------------------
-// Pure geometry for extrude / slice / bevel. All of these return NEW shapes
+// --- Flat 2D outline editing (v2) -------------------------------------------
+// Everything here is plan-view only: shapes are flat outlines on the floor
+// plan — no height, nothing stands up. Extend = push one edge of the 2D
+// outline straight out, slice = split an edge with a new point, bevel =
+// chamfer a corner flat. All of these return NEW shapes
 // and auto-convert rects to editable polygons (rectToPolygon).
 
 /** Rect -> equivalent 4-point polygon (id/name preserved). Polygons pass through (copied). */
@@ -233,10 +236,11 @@ export function edgeOutwardNormal(points, edgeIndex) {
 }
 
 /**
- * Extrude edge `edgeIndex` by `distance` ft along its outward normal
- * (negative distance extrudes inward, cutting a notch). The original edge's
+ * Extend edge `edgeIndex` straight out by `distance` ft in the flat plan,
+ * along its outward normal (a negative distance pushes the edge inward,
+ * cutting a notch into the outline). The original edge's
  * endpoints stay; a translated copy of the edge is inserted between them,
- * adding exactly 2 vertices. Outline order: ... a, a+extruded, b+extruded,
+ * adding exactly 2 vertices. Outline order: ... a, a+extended, b+extended,
  * b ... which keeps a simple outline for an outward bump-out, and for an
  * inward notch as long as |distance| stays within the neighbouring walls.
  * Area changes by edgeLength x distance (signed).
@@ -523,7 +527,7 @@ export function mountPlan(viewEl) {
     mode: "floor", // "floor" | "pitch"
     tool: "select", // "select" | "rect" | "polygon" | "slice"
     selectedId: null,
-    selEdge: null, // { shapeId, index } — selected edge (extrude/slice/length)
+    selEdge: null, // { shapeId, index } — selected edge (extend/slice/length)
     selVertex: null, // { shapeId, index } — selected corner (bevel/delete)
     notice: "",
     polyDraft: [], // in-progress polygon points
@@ -656,16 +660,16 @@ export function mountPlan(viewEl) {
         </div>`;
     } else if (edgeShape && st.selEdge) {
       const e = shapeEdges(edgeShape)[st.selEdge.index];
-      inner += `<p class="muted">Edge selected: <strong>${e ? escHtml(formatFtIn(e.length)) : ""}</strong> of ${escHtml(edgeShape.name || "shape")}. Drag the edge to extrude a bump-out (drag inward for a notch).</p>
+      inner += `<p class="muted">Edge selected: <strong>${e ? escHtml(formatFtIn(e.length)) : ""}</strong> of ${escHtml(edgeShape.name || "shape")}. Drag the edge to extend the outline out (drag inward for a notch).</p>
         <div class="actions">
-          <button type="button" id="ctx-extrude" class="primary">Extrude…</button>
+          <button type="button" id="ctx-extrude" class="primary">Extend edge…</button>
           <button type="button" id="ctx-slice">Slice edge…</button>
           <button type="button" id="ctx-length">Set length…</button>
         </div>`;
     } else if (!selected()) {
-      inner += `<p class="muted">Tap an edge to select it (extrude / slice), tap a corner to bevel it. Slice tool: tap anywhere on an edge to drop a new vertex there.</p>`;
+      inner += `<p class="muted">Tap an edge to select it (extend / slice), tap a corner to bevel it. Slice tool: tap anywhere on an edge to drop a new vertex there.</p>`;
     } else {
-      inner += `<p class="muted">Shape selected. Tap one of its edges or corners for CAD edits — extrude, slice, bevel.</p>`;
+      inner += `<p class="muted">Shape selected. Tap one of its edges or corners to edit the outline — extend, slice, bevel.</p>`;
     }
     return `<div id="plan-context" class="plan-context">${inner}</div>`;
   }
@@ -749,7 +753,7 @@ export function mountPlan(viewEl) {
       ${contextHtml()}
       ${sel ? `<div class="plan-sel">
           <label class="field"><span>Shape name</span><input id="plan-shape-name" type="text" value="${escHtml(sel.name || "")}"></label>
-          <p class="muted">${sel.type} · ${shapeArea(sel).toFixed(1)} sq ft · ${shapePerimeter(sel).toFixed(1)} ft perimeter. Tap a dimension for exact length, an edge to extrude/slice, a corner to bevel.</p>
+          <p class="muted">${sel.type} · ${shapeArea(sel).toFixed(1)} sq ft · ${shapePerimeter(sel).toFixed(1)} ft perimeter. Tap a dimension for exact length, an edge to extend/slice, a corner to bevel.</p>
           <div class="actions"><button type="button" id="plan-del-shape">Delete shape</button></div>
         </div>` : `<p class="muted">Rectangle: drag to draw. Polygon: tap points, then Close. Select: drag to move, drag corners to resize, tap a dimension to set its exact length. Grid snaps to 0.5 ft.</p>`}
       <div class="actions">
@@ -833,12 +837,12 @@ export function mountPlan(viewEl) {
     if (extrudeBtn) extrudeBtn.onclick = () => {
       const s = p.shapes.find((x) => x.id === st.selEdge?.shapeId);
       if (!s || !st.selEdge) return;
-      const raw = window.prompt("Extrude this edge outward by how many feet? (negative cuts a notch)", "2");
+      const raw = window.prompt("Extend this edge straight out by how many feet? (negative cuts a notch into the outline)", "2");
       if (raw == null) return;
       const d = parseLengthInput(raw);
       if (!Number.isFinite(d) || d === 0) return;
       replaceShape(s, extrudeEdge(s, st.selEdge.index, snapFt(d)));
-      st.notice = `Edge extruded ${snapFt(d)} ft. New edges have their own dimensions now.`;
+      st.notice = `Edge extended ${snapFt(d)} ft. The new outline edges have their own dimensions now.`;
       persist(); render();
     };
     const sliceBtn = st.el.querySelector("#ctx-slice");
@@ -981,8 +985,9 @@ export function mountPlan(viewEl) {
         }
         return;
       }
-      // Edge hit line: select the edge; dragging it EXTRUDES (design choice:
-      // drag-on-edge = extrude, drag-on-interior = move the whole shape).
+      // Edge hit line: select the edge; dragging it EXTENDS the flat outline
+      // from that edge (design choice: drag-on-edge = extend, drag-on-interior
+      // = move the whole shape).
       const edgeEl = evt.target.closest?.("[data-edge]");
       if (edgeEl && st.tool === "select") {
         const [sid, ei] = edgeEl.dataset.edge.split(":");
@@ -1060,7 +1065,7 @@ export function mountPlan(viewEl) {
         return;
       }
       if (d.kind === "extrude") {
-        // Dragging a selected edge extrudes it: the edge's translated copy
+        // Dragging a selected edge extends the outline from it: a copy of the edge
         // follows the drag distance along the outward normal (negative =
         // inward notch). Recomputed from the drag-start outline every move,
         // so the preview never accumulates error.

@@ -85,7 +85,7 @@ assert(summary.includes("125.0 sq ft"), "summary area");
 assert(summary.includes("6/12"), "summary pitch");
 assert(summary.includes("squares"), "summary squares");
 
-// --- v2 CAD ops ---------------------------------------------------------------
+// --- v2 flat outline ops (extend / slice / bevel) ---------------------------------------------------------------
 // rect -> polygon conversion preserves id/name/area
 const rp = rectToPolygon(rect);
 assert(rp.type === "polygon" && rp.id === "r1" && rp.name === "Living" && rp.points.length === 4, "rect->poly conversion");
