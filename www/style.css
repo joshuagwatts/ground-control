@@ -3738,8 +3738,13 @@ body.gc-desktop .hs-map-shell .leaflet-control-zoom {
 /* Tool row: tools only, exactly one row */
 .plan-tools{flex:none;display:flex;gap:.4rem}
 .plan-tools button{flex:1;min-height:3rem;padding:.6rem .4rem}
-/* The one context panel */
-.plan-panel{flex:0 1 auto;max-height:36vh;overflow-y:auto;border:1px solid var(--line);background:var(--panel);border-radius:var(--radius);padding:.6rem .75rem}
+/* The one context panel — FIXED height in every state (hint / drawing /
+   shape / face / corner). It used to size to its content, so selecting a
+   shape grew the panel, shrank the flex canvas, and the whole drawing
+   visibly jumped. Now the panel region never changes size; long
+   Measurements lists scroll inside it, and quieter states just leave
+   calm empty space at the bottom. */
+.plan-panel{flex:none;height:36vh;overflow-y:auto;border:1px solid var(--line);background:var(--panel);border-radius:var(--radius);padding:.6rem .75rem}
 .plan-panel p{margin:.1rem 0}
 .plan-panel .actions{display:flex;flex-wrap:wrap;gap:.4rem;margin-top:.5rem}
 .plan-panel .actions button{min-height:3rem;padding:.6rem .9rem}

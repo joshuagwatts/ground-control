@@ -724,6 +724,13 @@ export function mountPlan(viewEl) {
     return { x: w.x, y: w.y };
   }
   function viewBox() {
+    // The view is stored as the plan point at the canvas CENTRE (cx, cy)
+    // plus a width in feet; only the visible height is derived from the
+    // container's aspect. So a genuine container resize (rotate, keyboard
+    // opening) keeps the centre plan point exactly where it was — the
+    // drawing never re-centres or rescales sideways on a resize, and
+    // render() itself never touches st.view (only zoom / fit / pan /
+    // pinch / wheel do, all deliberate navigation).
     const { cx, cy, widthFt } = st.view;
     const svg = svgEl();
     const aspect = svg && svg.clientHeight > 0 ? svg.clientWidth / svg.clientHeight : 4 / 3;
@@ -1060,13 +1067,19 @@ export function mountPlan(viewEl) {
     });
   }
 
-  /** Re-render only the context panel (keeps an in-progress SVG drag alive). */
+  /** Re-render only the context panel (keeps an in-progress SVG drag alive).
+   *  The panel's own scroll position is carried across the swap: a
+   *  selection change highlights in place and must never scroll the panel
+   *  (or anything else) on the user's behalf. */
   function refreshPanel() {
     const panel = st.el.querySelector("#plan-panel");
     if (!panel) return;
+    const prevScroll = panel.scrollTop;
     const tmp = document.createElement("div");
     tmp.innerHTML = panelHtml();
-    panel.replaceWith(tmp.firstElementChild);
+    const fresh = tmp.firstElementChild;
+    panel.replaceWith(fresh);
+    if (fresh) fresh.scrollTop = prevScroll;
     bindContext();
     bindSelPanel();
   }
@@ -1150,6 +1163,14 @@ export function mountPlan(viewEl) {
     return true;
   }
 
+  /**
+   * Focus the open face-length input. ONLY called from the Measurements
+   * panel's own length button — a direct tap on the length control whose
+   * whole purpose is typing a new length, so the keyboard is expected.
+   * NEVER call this (or any .focus()) from a selection path: focusing an
+   * input in the panel makes the browser scroll it into view, which is
+   * the screen-jump bug this separation exists to prevent.
+   */
   function focusFaceInput() {
     const inp = st.el.querySelector(".plan-face-input") || st.el.querySelector("#ctx-face-len");
     if (inp) { inp.focus(); if (inp.select) inp.select(); }
@@ -1364,7 +1385,12 @@ export function mountPlan(viewEl) {
       const dimEl = evt.target.closest?.("[data-dim]");
       if (dimEl && st.tool === "select") {
         // Tapping a dimension label selects that face and opens its inline
-        // length editor (Measurements panel row + context bar) — no prompt.
+        // length editor in the panel — no prompt, and NO focus: focusing the
+        // panel input here made the browser scroll it into view and pop the
+        // keyboard, so a plain tap visibly jumped the whole screen. A
+        // selection change is highlight + panel swap ONLY (light refresh —
+        // the canvas element, its size, and the view are untouched); the
+        // user taps the length field themselves when they want to type.
         const [sid, ei] = dimEl.dataset.dim.split(":");
         const shape = p.shapes.find((s) => s.id === sid);
         if (!shape) return;
@@ -1372,8 +1398,7 @@ export function mountPlan(viewEl) {
         st.selEdge = { shapeId: sid, index: Number(ei) };
         st.selVertex = null;
         st.editFace = { shapeId: sid, index: Number(ei) };
-        render();
-        focusFaceInput();
+        refreshSelectionUi();
         return;
       }
       // Slice tool: tap near any edge -> drop a vertex at the projected point.
