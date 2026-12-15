@@ -5,6 +5,8 @@ import {
   rectToPolygon, normalizeShape, normalizePlan, signedPolygonArea,
   edgeOutwardNormal, extrudeEdge, sliceEdge, sliceEdgeAtPoint, projectPointOnEdge,
   bevelCorner, effectiveBevelDistance, deleteVertex,
+  cornerBisector, bevelPinPoint, bevelSetbackFromPin, applyBevelDrag, BEVEL_SNAP_FT,
+  lineIntersection, chamferInfo, restoreChamferCorner, applyChamferDrag,
   degToPitchX, pitchXToDeg, slopeFactor, roundPitchHalf, classifyPitch,
   pitchReadout, pitchedEstimate, tiltFromOrientation, buildPlanSummary,
   cloneShapes, createHistory, pushHistory, canUndo, canRedo, undoHistory, redoHistory,
@@ -336,6 +338,73 @@ function worldUnder(view, canvas, sx, sy) {
   // degenerate input is a no-op, not a NaN view
   const noop = pinchTransform(view0, canvas400, prev, { midX: 200, midY: 150, dist: 0 });
   assert(Number.isFinite(noop.cx) && Number.isFinite(noop.widthFt), "zero-distance pinch stays finite");
+}
+
+// --- v9 drag-bevel pin (pure) -----------------------------------------------------
+const ptsNear = (a, b, eps = 1e-9) => a.length === b.length && a.every((p, i) => near(p.x, b[i].x, eps) && near(p.y, b[i].y, eps));
+{
+  // 90-degree corner of the square at index 0 = (0,0); neighbours (0,10),(10,0)
+  const info = cornerBisector(square.points, 0);
+  assert(info, "bisector exists for a square corner");
+  assert(near(info.dir.x, Math.SQRT1_2, 1e-9) && near(info.dir.y, Math.SQRT1_2, 1e-9), "90 deg bisector runs at 45 deg into the shape");
+  assert(near(info.cosHalf, Math.SQRT1_2, 1e-9), "cos(phi/2) for a 90 deg corner");
+  assert(near(info.maxD, 5), "pin drag clamp = half the shorter adjacent edge");
+  // pin rest point: offsetFt from the corner along the bisector
+  const rest = bevelPinPoint(square.points, 0, 2);
+  assert(near(rest.x, Math.SQRT2, 1e-9) && near(rest.y, Math.SQRT2, 1e-9), "pin rest point sits on the bisector");
+  // a straight (180 deg) point has no bisector -> no pin
+  const straight = [{x:0,y:0},{x:5,y:0},{x:10,y:0},{x:10,y:10},{x:0,y:10}];
+  assert(cornerBisector(straight, 1) === null, "straight point: no bisector, no pin");
+  // pin dragged onto the chamfer midpoint reads back the exact setback
+  const mid3 = { x: 1.5, y: 1.5 }; // midpoint of the d=3 chamfer on corner 0
+  const sb = bevelSetbackFromPin(square.points, 0, mid3, 0);
+  assert(near(sb.d, 3, 1e-9), `pin at chamfer midpoint -> d=3, got ${sb.d}`);
+  // drag-bevel result equals bevelCorner(shape, i, d)
+  const dragRes = applyBevelDrag(square, 0, mid3, 0);
+  assert(near(dragRes.d, 3, 1e-9), "drag-bevel d");
+  assert(ptsNear(dragRes.shape.points, bevelCorner(square, 0, 3).points), "drag-bevel == bevelCorner(d)");
+  // sharp-corner rest offset is subtracted: resting reads 0, resting + d along the bisector reads d
+  assert(applyBevelDrag(square, 0, rest, 2).d === 0, "pin at rest -> d 0");
+  const plus = { x: rest.x + info.dir.x * 3 * info.cosHalf, y: rest.y + info.dir.y * 3 * info.cosHalf };
+  assert(near(applyBevelDrag(square, 0, plus, 2).d, 3, 1e-9), "rest offset + drag -> d 3");
+  // clamp at maxD
+  const far = { x: info.dir.x * 500, y: info.dir.y * 500 };
+  const clamped = applyBevelDrag(square, 0, far, 0);
+  assert(near(clamped.d, 5), `drag clamps at maxD -> ${clamped.d}`);
+  assert(ptsNear(clamped.shape.points, bevelCorner(square, 0, 5).points), "clamped drag == bevelCorner(maxD)");
+  // snap-to-0: a tiny drag is a no-op returning the original shape untouched
+  const tiny = { x: info.dir.x * 0.1, y: info.dir.y * 0.1 };
+  const snapped = applyBevelDrag(square, 0, tiny, 0);
+  assert(snapped.d === 0 && snapped.shape === square, "tiny drag snaps to 0, original shape returned");
+  assert(BEVEL_SNAP_FT === 0.25, "snap threshold is 0.25 ft");
+}
+{
+  // line intersection: crossing lines meet, parallel lines -> null
+  const x = lineIntersection({x:0,y:0},{x:10,y:10},{x:0,y:10},{x:10,y:0});
+  assert(near(x.x, 5) && near(x.y, 5), "line intersection at the crossing");
+  assert(lineIntersection({x:0,y:0},{x:10,y:0},{x:0,y:5},{x:10,y:5}) === null, "parallel lines -> null (degenerate, no pin)");
+  // chamfer detection + virtual corner on a real bevel (square corner 0, d=2)
+  const bv2 = bevelCorner(square, 0, 2);
+  const ci = chamferInfo(bv2.points, 0);
+  assert(ci, "bevelled edge detected as a chamfer");
+  assert(near(ci.virtualCorner.x, 0, 1e-9) && near(ci.virtualCorner.y, 0, 1e-9), "virtual corner reconstructed at (0,0)");
+  assert(near(ci.setback, 2, 1e-9), `chamfer setback reads back 2 -> ${ci.setback}`);
+  assert(near(ci.midPoint.x, 1, 1e-9) && near(ci.midPoint.y, 1, 1e-9), "chamfer midpoint");
+  // a plain square edge is NOT a chamfer (its adjacent faces are parallel)
+  assert(chamferInfo(square.points, 0) === null, "plain square edge is not a chamfer");
+  assert(chamferInfo(square.points, 1) === null, "plain square edge (right) is not a chamfer");
+  // restoring puts the sharp corner back — exactly the original square
+  const restored = restoreChamferCorner(bv2, 0);
+  assert(JSON.stringify(restored.points) === JSON.stringify(square.points), "restore chamfer == original square");
+  assert(restoreChamferCorner(square, 0) === null, "restore on a non-chamfer -> null");
+  // re-bevel from the existing chamfer: out to d=4, down to d=1, home to sharp
+  const up = applyChamferDrag(bv2, 0, { x: 2, y: 2 }); // midpoint of a d=4 chamfer
+  assert(near(up.d, 4, 1e-9) && ptsNear(up.shape.points, bevelCorner(square, 0, 4).points), "re-bevel up to d=4");
+  const down = applyChamferDrag(bv2, 0, { x: 0.5, y: 0.5 }); // midpoint of a d=1 chamfer
+  assert(near(down.d, 1, 1e-9) && ptsNear(down.shape.points, bevelCorner(square, 0, 1).points), "re-bevel down to d=1");
+  const sharp = applyChamferDrag(bv2, 0, { x: 0.05, y: 0.05 });
+  assert(sharp.d === 0 && JSON.stringify(sharp.shape.points) === JSON.stringify(square.points), "re-bevel dragged home restores the sharp corner");
+  assert(applyChamferDrag(square, 0, { x: 1, y: 1 }) === null, "chamfer drag on a non-chamfer -> null");
 }
 
 console.log("plan.test.mjs ok");

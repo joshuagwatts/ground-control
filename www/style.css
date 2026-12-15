@@ -3784,6 +3784,9 @@ body.gc-desktop .hs-map-shell .leaflet-control-zoom {
 .plan-edge-sel{stroke:#fff;stroke-width:.3;fill:none;pointer-events:none;stroke-linecap:round}
 .plan-vtx{fill:#0b0b0d;stroke:#fff;stroke-width:.14;cursor:grab}
 .plan-vtx.sel{fill:var(--phos);stroke:#fff;stroke-width:.18}
+.plan-bevel-pin{fill:#ff8c1a;stroke:#0b0b0d;stroke-width:.1;cursor:grab;pointer-events:none}
+.plan-bevel-pin-hit{fill:transparent;pointer-events:all;cursor:grab}
+.plan-bevel-lab{fill:#ffb35c;font-size:1.05px;font-weight:700;text-anchor:middle;pointer-events:none;paint-order:stroke;stroke:#0b0b0d;stroke-width:.28}
 /* Measurements: every face of the selected shape, inline length editors */
 .plan-faces{margin-top:.6rem;border-top:1px solid var(--line);padding-top:.55rem}
 .plan-faces h4{margin:0 0 .3rem;font-size:.95rem;color:var(--text)}

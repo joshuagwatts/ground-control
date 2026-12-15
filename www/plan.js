@@ -363,6 +363,171 @@ export function deleteVertex(shape, vertexIndex) {
   return { ...poly, points: out };
 }
 
+// --- Drag-bevel (the gold pin) ------------------------------------------------
+// Bevel by dragging a pin on the corner instead of typing a number. The pin
+// travels on the corner's bisector — the direction from the corner toward
+// the midpoint of the chamfer a bevel would cut. If a bevel with setback d
+// cuts points at distance d along both edges, the chamfer's midpoint sits at
+// distance d * cos(phi/2) from the corner along that bisector (phi = the
+// angle at the corner between the two edges). So a pin dragged to distance
+// t along the bisector maps to setback d = t / cos(phi/2), and a pin resting
+// on an existing chamfer's midpoint reads back exactly that chamfer's d.
+
+/** Setback below this (ft) snaps to 0 — the corner stays / becomes sharp. */
+export const BEVEL_SNAP_FT = 0.25;
+
+/**
+ * Corner geometry for the bevel pin: unit vectors toward the previous and
+ * next points, the bisector unit direction (toward the chamfer midpoint),
+ * cos(phi/2), and the bevel clamp (half the shorter adjacent edge).
+ * Returns null for a degenerate corner (zero-length edge, or a straight
+ * 180-degree point where the bisector direction is undefined).
+ */
+export function cornerBisector(points, vertexIndex) {
+  const pts = points || [];
+  if (pts.length < 3) return null;
+  const i = ((vertexIndex % pts.length) + pts.length) % pts.length;
+  const v = pts[i];
+  const prev = pts[(i - 1 + pts.length) % pts.length];
+  const next = pts[(i + 1) % pts.length];
+  const lp = Math.hypot(prev.x - v.x, prev.y - v.y);
+  const ln = Math.hypot(next.x - v.x, next.y - v.y);
+  if (lp < 1e-9 || ln < 1e-9) return null;
+  const u = { x: (prev.x - v.x) / lp, y: (prev.y - v.y) / lp };
+  const w = { x: (next.x - v.x) / ln, y: (next.y - v.y) / ln };
+  const sx = u.x + w.x, sy = u.y + w.y;
+  const sl = Math.hypot(sx, sy);
+  if (sl < 1e-6) return null; // straight point — no bisector, no pin
+  const cosPhi = Math.min(1, Math.max(-1, u.x * w.x + u.y * w.y));
+  return {
+    index: i,
+    vertex: { ...v },
+    dir: { x: sx / sl, y: sy / sl },
+    cosHalf: sl / 2, // == cos(phi/2)
+    angleDeg: (Math.acos(cosPhi) * 180) / Math.PI,
+    maxD: Math.min(lp, ln) / 2,
+  };
+}
+
+/** Where the pin rests on a SHARP corner: offsetFt from the corner along the bisector. */
+export function bevelPinPoint(points, vertexIndex, offsetFt) {
+  const info = cornerBisector(points, vertexIndex);
+  if (!info) return null;
+  return { x: info.vertex.x + info.dir.x * offsetFt, y: info.vertex.y + info.dir.y * offsetFt };
+}
+
+/**
+ * Setback for a pin dragged to world `point`: project the point onto the
+ * bisector line through the corner, subtract baseDist (the pin's rest
+ * offset on a sharp corner, so resting = d 0; 0 for an existing chamfer,
+ * whose pin rests on the chamfer midpoint), divide by cos(phi/2), clamp
+ * to [0, maxD]. Returns { d, raw, t, maxD } — d is clamped but NOT snapped;
+ * snapping lives in the apply* helpers.
+ */
+export function bevelSetbackFromPin(points, vertexIndex, point, baseDist = 0) {
+  const info = cornerBisector(points, vertexIndex);
+  if (!info || !point) return { d: 0, raw: 0, t: 0, maxD: 0 };
+  const t = (point.x - info.vertex.x) * info.dir.x + (point.y - info.vertex.y) * info.dir.y;
+  const raw = (t - (Number(baseDist) || 0)) / info.cosHalf;
+  return { d: Math.max(0, Math.min(info.maxD, raw)), raw, t, maxD: info.maxD };
+}
+
+/**
+ * Drag-bevel a sharp corner: returns { shape, d }. d below BEVEL_SNAP_FT
+ * snaps to 0 and the ORIGINAL shape is returned untouched (still a rect if
+ * it was one — no conversion for a no-op). Otherwise the result is exactly
+ * bevelCorner(shape, vertexIndex, d).
+ */
+export function applyBevelDrag(shape, vertexIndex, point, baseDist = 0) {
+  const poly = rectToPolygon(shape);
+  if (!poly || !poly.points) return { shape, d: 0 };
+  const { d } = bevelSetbackFromPin(poly.points, vertexIndex, point, baseDist);
+  if (d < BEVEL_SNAP_FT) return { shape, d: 0 };
+  return { shape: bevelCorner(shape, vertexIndex, d), d };
+}
+
+/** Intersection of the line through a,b with the line through c,d, or null when (near-)parallel. */
+export function lineIntersection(a, b, c, d) {
+  const d1x = b.x - a.x, d1y = b.y - a.y;
+  const d2x = d.x - c.x, d2y = d.y - c.y;
+  const denom = d1x * d2y - d1y * d2x;
+  const scale = Math.hypot(d1x, d1y) * Math.hypot(d2x, d2y);
+  if (scale < 1e-12 || Math.abs(denom) < 1e-9 * scale) return null;
+  const t = ((c.x - a.x) * d2y - (c.y - a.y) * d2x) / denom;
+  return { x: a.x + d1x * t, y: a.y + d1y * t };
+}
+
+/**
+ * Detect an existing chamfer on edge `edgeIndex` and reconstruct its
+ * virtual (original sharp) corner: the intersection of the lines extending
+ * the two faces adjacent to the edge. An edge only counts as a chamfer
+ * when the two endpoints sit at (nearly) EQUAL setbacks from that virtual
+ * corner, each endpoint lies between the virtual corner and its outer
+ * neighbour, and the setback respects the usual bevel clamp for the
+ * restored corner. Returns { edgeIndex, virtualCorner, setback, midPoint,
+ * restoredPoints } or null (incl. the near-parallel degenerate case).
+ */
+export function chamferInfo(points, edgeIndex) {
+  const pts = points || [];
+  const n = pts.length;
+  if (n < 4) return null;
+  const i = ((edgeIndex % n) + n) % n;
+  const pA = pts[i], pB = pts[(i + 1) % n];
+  const prev = pts[(i - 1 + n) % n], next = pts[(i + 2) % n];
+  const vc = lineIntersection(prev, pA, next, pB);
+  if (!vc) return null;
+  const dA = Math.hypot(pA.x - vc.x, pA.y - vc.y);
+  const dB = Math.hypot(pB.x - vc.x, pB.y - vc.y);
+  if (Math.min(dA, dB) < 0.05) return null;
+  if (Math.abs(dA - dB) > Math.max(0.03, 0.03 * Math.max(dA, dB))) return null;
+  const between = (outer, p) => {
+    const ex = vc.x - outer.x, ey = vc.y - outer.y;
+    const len2 = ex * ex + ey * ey;
+    if (len2 < 1e-12) return false;
+    const s = ((p.x - outer.x) * ex + (p.y - outer.y) * ey) / len2;
+    return s > 0.001 && s < 0.999;
+  };
+  if (!between(prev, pA) || !between(next, pB)) return null;
+  const restoredPoints = pts.map((p) => ({ ...p }));
+  restoredPoints.splice(i, 2, { ...vc });
+  const setback = (dA + dB) / 2;
+  if (setback > effectiveBevelDistance(restoredPoints, i, Infinity) + 1e-6) return null;
+  return {
+    edgeIndex: i,
+    virtualCorner: vc,
+    setback,
+    midPoint: { x: (pA.x + pB.x) / 2, y: (pA.y + pB.y) / 2 },
+    restoredPoints,
+  };
+}
+
+/** The shape with an existing chamfer's two points replaced by the sharp corner, or null. */
+export function restoreChamferCorner(shape, edgeIndex) {
+  const ci = chamferInfo(shapePoints(shape), edgeIndex);
+  if (!ci) return null;
+  const poly = rectToPolygon(shape);
+  return { ...poly, points: ci.restoredPoints };
+}
+
+/**
+ * Drag the pin of an EXISTING chamfer (edge `edgeIndex`): reconstruct the
+ * virtual corner, then run the same drag math from it — the pin rests on
+ * the chamfer midpoint, so baseDist is 0 and the current setback reads
+ * back exactly. Dragging far enough in restores the sharp corner (the
+ * returned shape is the restored one, d = 0). Returns
+ * { shape, d, vertexIndex, virtualCorner } or null when the edge is not a
+ * detectable chamfer.
+ */
+export function applyChamferDrag(shape, edgeIndex, point) {
+  const ci = chamferInfo(shapePoints(shape), edgeIndex);
+  if (!ci) return null;
+  const poly = rectToPolygon(shape);
+  const restored = { ...poly, points: ci.restoredPoints };
+  const { d } = bevelSetbackFromPin(ci.restoredPoints, ci.edgeIndex, point, 0);
+  if (d < BEVEL_SNAP_FT) return { shape: restored, d: 0, vertexIndex: ci.edgeIndex, virtualCorner: ci.virtualCorner };
+  return { shape: bevelCorner(restored, ci.edgeIndex, d), d, vertexIndex: ci.edgeIndex, virtualCorner: ci.virtualCorner };
+}
+
 // --- Undo / redo history (pure) ----------------------------------------------
 // History snapshots the floor-plan SHAPES ONLY — pitch readings saved on a
 // plan are not part of undo history. A snapshot (deep clone of the shapes
@@ -821,8 +986,55 @@ export function mountPlan(viewEl) {
         const isVtxSel = st.selVertex && st.selVertex.shapeId === s.id && st.selVertex.index === i;
         out += `<circle class="plan-vtx${isVtxSel ? " sel" : ""}" data-vertex="${s.id}:${i}" cx="${c.x}" cy="${c.y}" r="${st.view.widthFt * 0.02}"/>`;
       });
+      // The bevel pin — ONE gold diamond for the selected corner (or for
+      // the selected chamfer face), drawn last so it sits on top.
+      out += bevelPinSvg(s, pts);
     }
     return out;
+  }
+
+  /** World-units length of `px` screen pixels at the current zoom. */
+  function pxToWorld(px) {
+    const svg = svgEl();
+    const wpx = (svg && svg.clientWidth) || 360;
+    return (px * st.view.widthFt) / wpx;
+  }
+
+  /**
+   * The bevel pin for the selected shape: a gold diamond with a >=44px
+   * invisible touch target. On a sharp corner it rests ~20px from the
+   * corner along the bisector (clear of the corner handle); on an existing
+   * chamfer (selected corner is one of its points, or the chamfer face is
+   * selected) it rests on the chamfer midpoint. Mid-drag it follows the
+   * drag state and carries the live setback label. One pin at a time —
+   * only for the current selection.
+   */
+  function bevelPinSvg(s, pts) {
+    const hitR = pxToWorld(22);
+    const rVis = Math.max(pxToWorld(9), st.view.widthFt * 0.016);
+    const diamond = (c) => `<polygon class="plan-bevel-pin" points="${c.x},${c.y - rVis} ${c.x + rVis},${c.y} ${c.x},${c.y + rVis} ${c.x - rVis},${c.y}"/>`;
+    if (st.drag?.kind === "bevelpin" && st.drag.shapeId === s.id && st.drag.pinPos) {
+      const c = st.drag.pinPos;
+      return `<g data-bevel-pin="${s.id}">${diamond(c)}<circle class="plan-bevel-pin-hit" cx="${c.x}" cy="${c.y}" r="${hitR}"/><text class="plan-bevel-lab" x="${c.x}" y="${c.y - rVis * 2}">${escHtml(formatFtIn(st.drag.d))}</text></g>`;
+    }
+    let center = null;
+    if (st.selVertex && st.selVertex.shapeId === s.id) {
+      const vi = st.selVertex.index;
+      const ci = chamferInfo(pts, vi) || chamferInfo(pts, vi - 1);
+      center = ci ? ci.midPoint : bevelPinPoint(pts, vi, pxToWorld(20));
+    } else if (st.selEdge && st.selEdge.shapeId === s.id) {
+      const ci = chamferInfo(pts, st.selEdge.index);
+      if (ci) center = ci.midPoint;
+    }
+    if (!center) return "";
+    return `<g data-bevel-pin="${s.id}">${diamond(center)}<circle class="plan-bevel-pin-hit" cx="${center.x}" cy="${center.y}" r="${hitR}"/></g>`;
+  }
+
+  /** Existing-chamfer info for the selected corner of a shape, if any. */
+  function selVertexBevel(shape) {
+    if (!shape || !st.selVertex || st.selVertex.shapeId !== shape.id) return null;
+    const pts = shapePoints(shape);
+    return chamferInfo(pts, st.selVertex.index) || chamferInfo(pts, st.selVertex.index - 1);
   }
 
   function draftSvg() {
@@ -924,12 +1136,21 @@ export function mountPlan(viewEl) {
           <button type="button" id="plan-cancel-poly">Cancel</button>
         </div>`;
     } else if (vtxShape && st.selVertex) {
+      const dragD = st.drag?.kind === "bevelpin" ? st.drag.d : null;
+      const existBevel = dragD == null ? selVertexBevel(vtxShape) : null;
+      const bevelLine = dragD != null
+        ? `<p class="muted">Bevel setback: <strong>${escHtml(formatFtIn(dragD))}</strong></p>`
+        : existBevel
+          ? `<p class="muted">This corner is beveled at <strong>${escHtml(formatFtIn(existBevel.setback))}</strong> — drag the gold pin to change it, all the way in brings the sharp corner back.</p>`
+          : "";
       inner += `<p class="muted"><strong>Corner ${st.selVertex.index + 1}</strong> of ${escHtml(vtxShape.name || "shape")}. Drag it to reshape the outline.</p>
+        ${bevelLine}
         <div class="actions">
           <button type="button" id="ctx-bevel" class="primary">Bevel…</button>
           <button type="button" id="ctx-del-vertex">Delete point</button>
           <button type="button" id="ctx-back">✕ Back</button>
-        </div>`;
+        </div>
+        <p class="muted">or drag the gold pin on the corner</p>`;
     } else if (edgeShape && st.selEdge) {
       const e = shapeEdges(edgeShape)[st.selEdge.index];
       const faceNo = st.selEdge.index + 1;
@@ -1454,6 +1675,61 @@ export function mountPlan(viewEl) {
         }
         return;
       }
+      // Bevel pin: drag it along the corner's bisector to set the chamfer
+      // by hand. Checked before the corner handle — the pin is drawn on
+      // top of it. The drag captures this pointer, so it never becomes a
+      // corner drag / shape drag / pan; a second finger still routes to
+      // the pinch-cancel path above (drag.before rolls the preview back).
+      const pinEl = evt.target.closest?.("[data-bevel-pin]");
+      if (pinEl && st.tool === "select") {
+        const sid = pinEl.dataset.bevelPin;
+        const s = p.shapes.find((x) => x.id === sid);
+        if (s?.type === "polygon") {
+          const pts = shapePoints(s);
+          // The pin's 44px hit area necessarily overlaps the corner
+          // handle(s) it sits next to — a tap landing right ON a corner
+          // point is that point's drag, not the pin's (the pin is drawn
+          // on top, so the tap target is the pin even over a handle).
+          const nearPts = [];
+          if (st.selVertex && st.selVertex.shapeId === sid && pts[st.selVertex.index]) nearPts.push({ p: pts[st.selVertex.index], index: st.selVertex.index });
+          if (st.selEdge && st.selEdge.shapeId === sid) {
+            const ci0 = chamferInfo(pts, st.selEdge.index);
+            if (ci0) nearPts.push({ p: pts[ci0.edgeIndex], index: ci0.edgeIndex }, { p: pts[(ci0.edgeIndex + 1) % pts.length], index: (ci0.edgeIndex + 1) % pts.length });
+          }
+          const nearHit = nearPts.find((q) => Math.hypot(w.x - q.p.x, w.y - q.p.y) < pxToWorld(11));
+          if (nearHit) {
+            st.selectedId = sid;
+            st.selVertex = { shapeId: sid, index: nearHit.index };
+            st.selEdge = null;
+            st.drag = { kind: "vertex", shapeId: sid, index: nearHit.index, before: cloneShapes(p.shapes) };
+            svg.setPointerCapture(evt.pointerId);
+            refreshSelectionUi();
+            return;
+          }
+          let drag = null;
+          // Existing chamfer? The pin sits on its midpoint and the drag
+          // runs from the reconstructed virtual (sharp) corner.
+          let ci = null;
+          if (st.selEdge && st.selEdge.shapeId === sid) ci = chamferInfo(pts, st.selEdge.index);
+          if (!ci && st.selVertex && st.selVertex.shapeId === sid) ci = chamferInfo(pts, st.selVertex.index) || chamferInfo(pts, st.selVertex.index - 1);
+          if (ci) {
+            const info = cornerBisector(ci.restoredPoints, ci.edgeIndex);
+            if (info) drag = { kind: "bevelpin", mode: "chamfer", shapeId: sid, vertexIndex: ci.edgeIndex, edgeIndex: ci.edgeIndex, origShape: JSON.parse(JSON.stringify(s)), corner: { ...ci.virtualCorner }, dir: info.dir, cosHalf: info.cosHalf, baseT: 0, d: ci.setback, pinPos: { ...ci.midPoint }, before: cloneShapes(p.shapes) };
+          } else if (st.selVertex && st.selVertex.shapeId === sid) {
+            const info = cornerBisector(pts, st.selVertex.index);
+            if (info) {
+              const baseT = pxToWorld(20); // the pin's rest offset — resting reads d = 0
+              drag = { kind: "bevelpin", mode: "sharp", shapeId: sid, vertexIndex: st.selVertex.index, origShape: JSON.parse(JSON.stringify(s)), corner: { ...info.vertex }, dir: info.dir, cosHalf: info.cosHalf, baseT, d: 0, pinPos: { x: info.vertex.x + info.dir.x * baseT, y: info.vertex.y + info.dir.y * baseT }, before: cloneShapes(p.shapes) };
+            }
+          }
+          if (drag) {
+            st.selectedId = sid;
+            st.drag = drag;
+            svg.setPointerCapture(evt.pointerId);
+          }
+        }
+        return;
+      }
       // Vertex handle: select the corner and drag it to reshape the polygon.
       const vertexEl = evt.target.closest?.("[data-vertex]");
       if (vertexEl && st.tool === "select") {
@@ -1573,6 +1849,25 @@ export function mountPlan(viewEl) {
         }
         return;
       }
+      if (d.kind === "bevelpin") {
+        // Rebuild the preview from the drag-start shape on every move —
+        // the bevel is applied fresh to the original (or reconstructed)
+        // corner, never stacked on the last preview.
+        const s = p.shapes.find((x) => x.id === d.shapeId);
+        if (!s) return;
+        const res = d.mode === "chamfer" ? applyChamferDrag(d.origShape, d.edgeIndex, w) : applyBevelDrag(d.origShape, d.vertexIndex, w, d.baseT);
+        if (!res) return;
+        d.d = res.d;
+        replaceShape(s, res.shape);
+        const along = d.baseT + res.d * d.cosHalf;
+        d.pinPos = { x: d.corner.x + d.dir.x * along, y: d.corner.y + d.dir.y * along };
+        refreshSvgOnly();
+        // Keep the corner card's setback line in step when it changes
+        // (panel only — no focus, no scroll, canvas untouched).
+        const step = Math.round(res.d * 20);
+        if (d.panelStep !== step) { d.panelStep = step; refreshPanel(); }
+        return;
+      }
       if (d.kind === "extrude") {
         // Dragging a selected edge extends the outline from it: a copy of the edge
         // follows the drag distance along the outward normal (negative =
@@ -1622,11 +1917,28 @@ export function mountPlan(viewEl) {
           persist();
         }
       }
-      if (d.kind === "move" || d.kind === "resize" || d.kind === "vertex" || d.kind === "extrude") {
+      if (d.kind === "move" || d.kind === "resize" || d.kind === "vertex" || d.kind === "extrude" || d.kind === "bevelpin") {
         // One undo step per drag: push the drag-start snapshot, and only
         // when the drag actually changed the shapes.
         if (d.before && JSON.stringify(d.before) !== JSON.stringify(p.shapes)) pushHistory(st.history, d.before);
         persist();
+      }
+      if (d.kind === "bevelpin") {
+        // Land the selection on what the drag produced: a created chamfer
+        // selects its face (so its measurement is right there); a drag
+        // back to sharp keeps the corner selected.
+        const changed = d.before && JSON.stringify(d.before) !== JSON.stringify(p.shapes);
+        st.selectedId = d.shapeId;
+        if (d.d > 0) {
+          st.selEdge = { shapeId: d.shapeId, index: d.vertexIndex };
+          st.selVertex = null;
+          st.editFace = null;
+          st.notice = `Corner beveled at ${formatFtIn(d.d)} — the chamfer face is selected, its length is in Measurements.`;
+        } else {
+          st.selVertex = { shapeId: d.shapeId, index: d.vertexIndex };
+          st.selEdge = null;
+          if (changed) st.notice = "Sharp corner restored.";
+        }
       }
       render();
     };
