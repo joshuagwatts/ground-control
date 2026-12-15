@@ -3704,14 +3704,17 @@ body.gc-desktop .hs-map-shell .leaflet-control-zoom {
 .fv-toggle.sel { background: var(--trim); color: #1c1400; font-weight: 700; }
 .fv-set-close { margin-top: .4rem; padding: .9rem; border-radius: .6rem; border: none; background: var(--trim); color: #1c1400; font-weight: 700; font-size: 1rem; }
 
-/* === Plan (floor plan + pitch finder) — v0.2.374 layout ===
+/* === Plan (floor plan + pitch finder) — v0.2.376 layout ===
    The drawing IS the screen. In floor mode the only layout row is the
    slim header; the stage fills ALL remaining height and every control
    floats on it in one translucent pill/card system: Undo/Redo top-left,
    zoom top-right, stats chip top-centre, and a bottom dock holding the
-   context card, Delete shape, and the tool pill. Nothing in the layout
-   flow can resize the canvas, so selection/state changes can never
-   move the drawing. Pitch mode keeps its single scrolling column. */
+   dock slot and the tool pill. The dock slot is a SLIM selection bar
+   by default (v0.2.376: selecting is quiet — the full editor card
+   opens only on demand via its [Measurements]/[Edit] buttons, and
+   Delete shape lives in that bar). Nothing in the layout flow can
+   resize the canvas, so selection/state changes can never move the
+   drawing. Pitch mode keeps its single scrolling column. */
 .plan-wrap{display:flex;flex-direction:column;gap:.5rem;height:100%;min-height:0}
 /* Header row: [ Plan | Pitch ] segmented + Plans button */
 .plan-head{flex:none;display:flex;gap:.5rem;align-items:stretch}
@@ -3741,27 +3744,31 @@ body.gc-desktop .hs-map-shell .leaflet-control-zoom {
 .plan-overlay-zoom{top:.5rem;right:.5rem}
 .plan-overlay-zoom button{min-width:2.5rem;padding:.4rem .5rem;font-size:1.05rem}
 /* Bottom dock: full-stage overlay (touches pass through except on its
-   children), bottom-anchored stack — context card on top, Delete shape
-   under it at the left, tool pill centred at the very bottom. The three
-   are in flow inside the dock, so they can never overlap each other,
-   in any state. */
+   children), bottom-anchored stack — the dock slot (slim selection bar
+   or, on demand, the editor card) on top, tool pill centred at the very
+   bottom. The two are in flow inside the dock, so they can never
+   overlap each other, in any state. */
 .plan-dock{position:absolute;inset:0;z-index:4;display:flex;flex-direction:column;justify-content:flex-end;gap:.5rem;padding:.6rem;pointer-events:none}
 .plan-dock>*{pointer-events:auto}
-/* Delete shape: visible in EVERY selection state (shape / face /
-   corner). Pure show/hide inside the dock — it never affects the
-   canvas size or the view. */
-.plan-del{align-self:flex-start}
-.plan-del[hidden]{display:none}
-.plan-del button{background:rgba(96,22,22,.92);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);border:1px solid #a34a4a;border-radius:999px;color:#ffb9b9;font-weight:650;min-height:3rem;padding:.6rem 1rem;font-size:.98rem}
 /* Tool pill: the four drawing tools as one floating segmented pill */
 .plan-tool-pill{align-self:center;display:flex;gap:.15rem;background:rgba(18,18,20,.88);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);border:1px solid var(--line);border-radius:999px;padding:.22rem}
 .plan-tool-pill button{background:transparent;border-color:transparent;border-radius:999px;min-height:2.75rem;padding:.5rem .75rem;font-size:.93rem;white-space:nowrap}
-/* The one context card — floats in the dock above Delete + the tool
-   pill, capped at ~38% of the stage height, scrolling internally.
-   With nothing selected it collapses to a slim hint pill. Because it
+/* The dock slot — floats in the dock above the tool pill. By default
+   it is the SLIM selection bar (one row: what is selected + its two
+   buttons); the full editor card renders here only on demand and is
+   capped at ~38% of the stage height, scrolling internally. With
+   nothing selected it collapses to a slim hint pill. Because it
    floats, its height changes can never resize the canvas. */
 .plan-panel{align-self:stretch;max-height:38%;overflow-y:auto;border:1px solid var(--line);background:rgba(18,18,20,.9);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);border-radius:14px;padding:.6rem .75rem}
 .plan-panel.collapsed{align-self:center;max-height:none;border-radius:999px;padding:.35rem .85rem;text-align:center}
+/* Slim selection bar / notice bar / polygon-drawing bar: one quiet row */
+.plan-panel.slim{align-self:stretch;max-height:none;border-radius:999px;padding:.3rem .45rem .3rem .9rem;display:flex;align-items:center;gap:.6rem;min-height:2.9rem;overflow:visible}
+.plan-panel.slim .plan-bar-text{flex:1;font-size:.93rem;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.plan-panel.slim.notice{justify-content:center}
+.plan-panel.slim.notice .plan-bar-text{flex:none;color:var(--phos);text-align:center}
+.plan-bar-btns{flex:none;display:flex;gap:.35rem}
+.plan-bar-btns button{min-height:2.4rem;padding:.35rem .85rem;border-radius:999px;font-size:.92rem;white-space:nowrap}
+.plan-bar-btns button.danger{background:rgba(96,22,22,.92);border-color:#a34a4a;color:#ffb9b9;font-weight:650}
 .plan-panel p{margin:.1rem 0}
 .plan-panel .actions{display:flex;flex-wrap:wrap;gap:.4rem;margin-top:.5rem}
 .plan-panel .actions button{min-height:3rem;padding:.6rem .9rem}

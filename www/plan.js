@@ -797,6 +797,7 @@ function escHtml(s) {
 
 export function unmountPlan() {
   if (!mounted) return;
+  if (mounted.noticeTimer) { clearTimeout(mounted.noticeTimer); mounted.noticeTimer = null; }
   if (mounted.sensorOn) stopSensor(mounted);
   if (mounted._onKey) document.removeEventListener("keydown", mounted._onKey);
   mounted = null;
@@ -816,6 +817,8 @@ export function mountPlan(viewEl) {
     store,
     mode: "floor", // "floor" | "pitch"
     sheetOpen: false, // Plans sheet (name/address/save/list/copy) visibility
+    editorOpen: false, // the full editor card shows ONLY on demand ([Measurements]/[Edit] in the slim bar)
+    noticeTimer: null, // pending auto-clear for the transient notice bar
     tool: "select", // "select" | "rect" | "polygon" | "slice"
     history: createHistory(100), // shapes-only undo/redo (pitches excluded)
     selectedId: null,
@@ -839,16 +842,39 @@ export function mountPlan(viewEl) {
   const plan = () => st.store.plans.find((p) => p.id === st.store.currentId) || st.store.plans[0];
   const persist = () => { const p = plan(); if (p) p.updatedAt = Date.now(); saveStore(st.store); };
   const selected = () => (plan()?.shapes || []).find((s) => s.id === st.selectedId) || null;
-  // True whenever a shape is selected at ANY level — the shape itself, one
-  // of its faces, or one of its corners. Drives the canvas Delete overlay,
-  // which must show in all three states.
-  const anyShapeSelected = () => {
-    const shapes = plan()?.shapes || [];
-    if (st.selectedId && shapes.find((s) => s.id === st.selectedId)) return true;
-    if (st.selEdge && shapes.find((s) => s.id === st.selEdge.shapeId)) return true;
-    if (st.selVertex && shapes.find((s) => s.id === st.selVertex.shapeId)) return true;
-    return false;
-  };
+
+  // -- notices -----------------------------------------------------------------
+  // A notice is transient text, not a popup: with the editor closed it
+  // takes over the slim dock bar (see panelHtml) until the next selection
+  // change or ~3s pass, then the bar re-renders to the selection/hint.
+  // With the editor open it shows as a single line at the top of the card
+  // and clears the same way, leaving the editor open.
+  function showNotice(msg) {
+    st.notice = msg;
+    if (st.noticeTimer) clearTimeout(st.noticeTimer);
+    st.noticeTimer = setTimeout(() => {
+      st.noticeTimer = null;
+      if (mounted !== st) return;
+      st.notice = "";
+      refreshPanel();
+    }, 3000);
+  }
+  function clearNotice() {
+    st.notice = "";
+    if (st.noticeTimer) { clearTimeout(st.noticeTimer); st.noticeTimer = null; }
+  }
+  // Every selection change closes the on-demand editor, drops any open
+  // face-row editor, and clears a showing notice — selecting is quiet:
+  // the slim bar, never the full editor card. Called from every canvas
+  // selection path and every non-canvas selection change (delete, slice,
+  // undo restore, plan/tool switch handled at their sites). Editor-internal
+  // interactions (Measurements rows, face Apply) do NOT call this, so the
+  // editor stays open while the user is working in it.
+  function onSelectionChange() {
+    st.editorOpen = false;
+    st.editFace = null;
+    clearNotice();
+  }
 
   // -- undo / redo -------------------------------------------------------------
   // Snapshot the shapes BEFORE each committed edit (one per finished op or
@@ -861,6 +887,7 @@ export function mountPlan(viewEl) {
     // selection never survives a restore (indices may mean something else).
     if (st.selectedId && !p.shapes.find((s) => s.id === st.selectedId)) st.selectedId = null;
     st.selEdge = null; st.selVertex = null; st.polyDraft = [];
+    st.editorOpen = false; st.editFace = null; // undo/redo closes the editor
     persist(); render();
   }
   function doUndo() {
@@ -886,7 +913,8 @@ export function mountPlan(viewEl) {
     snapshotBefore(); // delete is undoable — no confirm dialog needed
     p.shapes = p.shapes.filter((s) => s.id !== targetId);
     st.selectedId = null; st.selEdge = null; st.selVertex = null;
-    st.notice = "Shape deleted — Undo brings it back.";
+    onSelectionChange();
+    showNotice("Shape deleted — Undo brings it back.");
     persist(); render();
   }
 
@@ -1112,30 +1140,69 @@ export function mountPlan(viewEl) {
   }
 
   /**
-   * THE context card — a floating card in the stage's bottom dock (see
-   * render()). Its content swaps by state: polygon drawing / corner
-   * selected / face selected / shape selected / nothing selected. With
-   * nothing selected and no polygon being drawn it collapses to a slim
-   * one-line hint pill. Face-length editing lives ONLY here (Measurements
-   * rows + the face state). Delete shape is NOT here — it floats in the
-   * dock between this card and the tool pill (see render()), so it stays
-   * visible in every selection state without scrolling this card.
+   * THE bottom dock slot (#plan-panel). Selecting is QUIET: a selection
+   * shows only a slim one-line bar here — name/face/corner + the two
+   * buttons that state needs ([Measurements]/[Edit] and [Delete]). The
+   * full editor card (editorHtml) renders ONLY when st.editorOpen is set
+   * by those buttons, and every selection change resets it (see
+   * onSelectionChange), so the card never auto-opens. A notice takes
+   * over the bar briefly (see showNotice). Polygon drawing is an active
+   * task, not a selection, so its Close/Cancel controls stay visible in
+   * the same slim-bar form factor. Delete shape lives in the slim bar —
+   * visible in every selection state, where his thumb already is; there
+   * is no separate Delete overlay anymore.
    */
   function panelHtml() {
     const p = plan();
-    let inner = "";
-    if (st.notice) inner += `<p class="plan-notice">${escHtml(st.notice)}</p>`;
     const vtxShape = p && st.selVertex ? p.shapes.find((s) => s.id === st.selVertex.shapeId) : null;
     const edgeShape = p && st.selEdge ? p.shapes.find((s) => s.id === st.selEdge.shapeId) : null;
     const sel = selected();
     if (st.polyDraft.length) {
       const n = st.polyDraft.length;
-      inner += `<p class="muted">Drawing outline — <strong>${n} point${n === 1 ? "" : "s"}</strong> placed. Tap the canvas to add points${n >= 3 ? ", or tap the first point to close the shape" : ""}.</p>
-        <div class="actions">
+      return `<div class="plan-panel slim" id="plan-panel">
+        <span class="plan-bar-text">Drawing outline — <strong>${n} point${n === 1 ? "" : "s"}</strong> placed. Tap the canvas to add points${n >= 3 ? ", or tap the first point to close" : ""}.</span>
+        <span class="plan-bar-btns">
           ${n >= 3 ? `<button type="button" id="plan-close-poly" class="primary">Close shape</button>` : ""}
           <button type="button" id="plan-cancel-poly">Cancel</button>
-        </div>`;
-    } else if (vtxShape && st.selVertex) {
+        </span></div>`;
+    }
+    if (st.editorOpen && (vtxShape || edgeShape || sel)) {
+      return `<div class="plan-panel" id="plan-panel">${editorHtml(vtxShape, edgeShape, sel)}</div>`;
+    }
+    if (st.notice) {
+      return `<div class="plan-panel slim notice" id="plan-panel"><span class="plan-bar-text">${escHtml(st.notice)}</span></div>`;
+    }
+    if (vtxShape && st.selVertex) {
+      return `<div class="plan-panel slim" id="plan-panel">
+        <span class="plan-bar-text"><strong>Corner ${st.selVertex.index + 1}</strong> of ${escHtml(vtxShape.name || "shape")}</span>
+        <span class="plan-bar-btns"><button type="button" data-bar-edit>Edit</button><button type="button" class="danger" data-bar-delete>Delete</button></span></div>`;
+    }
+    if (edgeShape && st.selEdge) {
+      const e = shapeEdges(edgeShape)[st.selEdge.index];
+      return `<div class="plan-panel slim" id="plan-panel">
+        <span class="plan-bar-text"><strong>Face ${st.selEdge.index + 1}</strong> · ${e ? escHtml(formatFtIn(e.length)) : ""}</span>
+        <span class="plan-bar-btns"><button type="button" data-bar-edit>Edit</button><button type="button" class="danger" data-bar-delete>Delete</button></span></div>`;
+    }
+    if (sel) {
+      return `<div class="plan-panel slim" id="plan-panel">
+        <span class="plan-bar-text"><strong>${escHtml(sel.name || "Shape")}</strong> · ${fmtStat(shapeArea(sel))} sq ft</span>
+        <span class="plan-bar-btns"><button type="button" data-bar-edit>Measurements</button><button type="button" class="danger" data-bar-delete>Delete</button></span></div>`;
+    }
+    return `<div class="plan-panel collapsed" id="plan-panel"><p class="muted plan-hint">Draw a shape, or tap one to select it · 2 fingers zoom/pan</p></div>`;
+  }
+
+  /**
+   * The full editor card — rendered ONLY on demand (st.editorOpen, set by
+   * the slim bar's [Measurements]/[Edit] buttons). Same contents the old
+   * always-open card states had: shape = name field + Measurements face
+   * list; face = length field + Apply + Extend/Slice; corner = Bevel… /
+   * Delete point / gold-pin hint. [✕ Close] returns to the slim bar with
+   * the selection kept. Applying an edit in here keeps the card open.
+   */
+  function editorHtml(vtxShape, edgeShape, sel) {
+    let inner = "";
+    if (st.notice) inner += `<p class="plan-notice">${escHtml(st.notice)}</p>`;
+    if (vtxShape && st.selVertex) {
       const dragD = st.drag?.kind === "bevelpin" ? st.drag.d : null;
       const existBevel = dragD == null ? selVertexBevel(vtxShape) : null;
       const bevelLine = dragD != null
@@ -1148,7 +1215,7 @@ export function mountPlan(viewEl) {
         <div class="actions">
           <button type="button" id="ctx-bevel" class="primary">Bevel…</button>
           <button type="button" id="ctx-del-vertex">Delete point</button>
-          <button type="button" id="ctx-back">✕ Back</button>
+          <button type="button" id="ctx-close-editor">✕ Close</button>
         </div>
         <p class="muted">or drag the gold pin on the corner</p>`;
     } else if (edgeShape && st.selEdge) {
@@ -1163,17 +1230,17 @@ export function mountPlan(viewEl) {
         <div class="actions">
           <button type="button" id="ctx-extrude">Extend edge…</button>
           <button type="button" id="ctx-slice">Slice edge…</button>
-          <button type="button" id="ctx-back">✕ Back</button>
+          <button type="button" id="ctx-close-editor">✕ Close</button>
         </div>`;
     } else if (sel) {
       inner += `<label class="field"><span>Shape name</span><input id="plan-shape-name" type="text" value="${escHtml(sel.name || "")}"></label>
         <p class="muted">${escHtml(sel.name || "Shape")} · ${sel.type} · ${shapeArea(sel).toFixed(1)} sq ft · ${shapePerimeter(sel).toFixed(1)} ft perimeter. Tap a face below — or an edge or corner on the drawing — to edit the outline.</p>
-        ${facesHtml(sel)}`;
-    } else {
-      inner += `<p class="muted plan-hint">Draw a shape, or tap one to select it · 2 fingers zoom/pan</p>`;
+        ${facesHtml(sel)}
+        <div class="actions">
+          <button type="button" id="ctx-close-editor">✕ Close</button>
+        </div>`;
     }
-    const collapsed = !st.polyDraft.length && !vtxShape && !edgeShape && !sel;
-    return `<div class="plan-panel${collapsed ? " collapsed" : ""}" id="plan-panel">${inner}</div>`;
+    return inner;
   }
 
   function pitchHtml() {
@@ -1242,9 +1309,6 @@ export function mountPlan(viewEl) {
         ${statsHtml()}
         <div class="plan-dock">
           ${panelHtml()}
-          <div class="plan-del" id="plan-del-overlay" ${anyShapeSelected() ? "" : "hidden"}>
-            <button type="button" id="plan-del-shape">Delete shape</button>
-          </div>
           <div class="plan-tool-pill" role="group" aria-label="Drawing tools">
             <button type="button" data-tool="select" class="${st.tool === "select" ? "on" : ""}">Select</button>
             <button type="button" data-tool="rect" class="${st.tool === "rect" ? "on" : ""}">Rectangle</button>
@@ -1260,10 +1324,10 @@ export function mountPlan(viewEl) {
 
   function bindCommon() {
     st.el.querySelectorAll("[data-mode]").forEach((b) => {
-      b.onclick = () => { st.mode = b.dataset.mode; st.polyDraft = []; render(); };
+      b.onclick = () => { st.mode = b.dataset.mode; st.polyDraft = []; st.editorOpen = false; render(); };
     });
     const plansBtn = st.el.querySelector("#plan-plans-btn");
-    if (plansBtn) plansBtn.onclick = () => { st.sheetOpen = !st.sheetOpen; render(); };
+    if (plansBtn) plansBtn.onclick = () => { st.sheetOpen = !st.sheetOpen; st.editorOpen = false; render(); };
     bindSheet();
   }
 
@@ -1293,20 +1357,20 @@ export function mountPlan(viewEl) {
     const newBtn = st.el.querySelector("#plan-new");
     if (newBtn) newBtn.onclick = () => {
       const np = emptyPlan(`Plan ${st.store.plans.length + 1}`);
-      st.store.plans.unshift(np); st.store.currentId = np.id; st.selectedId = null; st.selEdge = null; st.selVertex = null; st.polyDraft = [];
+      st.store.plans.unshift(np); st.store.currentId = np.id; st.selectedId = null; st.selEdge = null; st.selVertex = null; st.polyDraft = []; st.editorOpen = false;
       st.sheetOpen = false;
       resetHistory(); // undo history is per-plan shapes; switching plans resets it
       persist(); render();
     };
     st.el.querySelectorAll("[data-loadplan]").forEach((b) => {
-      b.onclick = () => { st.store.currentId = b.dataset.loadplan; st.selectedId = null; st.selEdge = null; st.selVertex = null; st.polyDraft = []; st.sheetOpen = false; resetHistory(); persist(); render(); };
+      b.onclick = () => { st.store.currentId = b.dataset.loadplan; st.selectedId = null; st.selEdge = null; st.selVertex = null; st.polyDraft = []; st.sheetOpen = false; st.editorOpen = false; resetHistory(); persist(); render(); };
     });
     st.el.querySelectorAll("[data-delplan]").forEach((b) => {
       b.onclick = () => {
         st.store.plans = st.store.plans.filter((pl) => pl.id !== b.dataset.delplan);
         if (!st.store.plans.length) st.store.plans = [emptyPlan()];
         if (!st.store.plans.find((pl) => pl.id === st.store.currentId)) st.store.currentId = st.store.plans[0].id;
-        st.selectedId = null; st.selEdge = null; st.selVertex = null; resetHistory(); persist(); render();
+        st.selectedId = null; st.selEdge = null; st.selVertex = null; st.editorOpen = false; resetHistory(); persist(); render();
       };
     });
   }
@@ -1324,31 +1388,44 @@ export function mountPlan(viewEl) {
     const fresh = tmp.firstElementChild;
     panel.replaceWith(fresh);
     if (fresh) fresh.scrollTop = prevScroll;
-    bindContext();
-    bindSelPanel();
+    bindDock();
   }
 
-  /** Undo / Redo / Delete shape live as canvas overlays — bind once per render. */
+  /** Everything the dock slot can contain gets bound through here: the
+   *  slim bar's buttons, the editor card's controls, and the
+   *  Measurements rows. */
+  function bindDock() {
+    bindContext();
+    bindSelPanel();
+    bindBar();
+  }
+
+  /** The slim selection bar: [Measurements]/[Edit] opens the editor card
+   *  (the ONLY place st.editorOpen is set true), [Delete] deletes the
+   *  selected shape (or the shape the selected face/corner belongs to). */
+  function bindBar() {
+    const editBtn = st.el.querySelector("#plan-panel [data-bar-edit]");
+    if (editBtn) editBtn.onclick = () => { st.editorOpen = true; refreshPanel(); };
+    const delBtn = st.el.querySelector("#plan-panel [data-bar-delete]");
+    if (delBtn) delBtn.onclick = () => deleteSelectedShape();
+  }
+
+  /** Undo / Redo live as canvas overlays — bind once per render. */
   function bindOverlays() {
     const undoBtn = st.el.querySelector("#plan-undo");
     if (undoBtn) undoBtn.onclick = () => doUndo();
     const redoBtn = st.el.querySelector("#plan-redo");
     if (redoBtn) redoBtn.onclick = () => doRedo();
-    const delBtn = st.el.querySelector("#plan-del-shape");
-    if (delBtn) delBtn.onclick = () => deleteSelectedShape();
   }
 
-  /** Refresh the overlays' state (mid-drag safe): Undo/Redo disabled state
-   *  and the Delete overlay's visibility. The Delete overlay element is
-   *  always in the floor-mode DOM and is an absolutely-positioned overlay,
-   *  so showing/hiding it never changes the canvas size or the view. */
+  /** Refresh the overlays' state (mid-drag safe): Undo/Redo disabled
+   *  state. (Delete shape used to be an overlay too — it now lives in
+   *  the slim selection bar, rebound with the dock on every refresh.) */
   function refreshOverlays() {
     const undoBtn = st.el.querySelector("#plan-undo");
     if (undoBtn) undoBtn.disabled = !canUndo(st.history);
     const redoBtn = st.el.querySelector("#plan-redo");
     if (redoBtn) redoBtn.disabled = !canRedo(st.history);
-    const delOverlay = st.el.querySelector("#plan-del-overlay");
-    if (delOverlay) delOverlay.hidden = !anyShapeSelected();
   }
 
   /**
@@ -1380,8 +1457,10 @@ export function mountPlan(viewEl) {
       <p class="muted">Setting a face moves its far corner along the face, so the next face's length changes too — the list above always shows the current lengths.</p></div>`;
   }
 
-  /** Select a face (edge) of a shape: canvas highlight, context bar and
-   *  Measurements panel all read the same selEdge state, so they stay in sync. */
+  /** Select a face (edge) of a shape: canvas highlight, the slim bar and
+   *  the Measurements list all read the same selEdge state, so they stay
+   *  in sync. Only called from inside the open editor (Measurements rows),
+   *  so it deliberately does NOT reset st.editorOpen. */
   function selectFace(shapeId, index) {
     st.selectedId = shapeId;
     st.selEdge = { shapeId, index };
@@ -1399,7 +1478,7 @@ export function mountPlan(viewEl) {
     if (!shape) return false;
     const len = parseLengthInput(raw);
     if (!Number.isFinite(len) || len <= 0) {
-      st.notice = `Couldn't read that length — try 12.5 or 12' 6".`;
+      showNotice(`Couldn't read that length — try 12.5 or 12' 6".`);
       render();
       return false;
     }
@@ -1409,7 +1488,7 @@ export function mountPlan(viewEl) {
     st.selEdge = { shapeId, index };
     st.selVertex = null;
     st.editFace = null;
-    st.notice = `Face ${index + 1} set to ${formatFtIn(len)}.`;
+    showNotice(`Face ${index + 1} set to ${formatFtIn(len)}.`);
     persist(); render();
     return true;
   }
@@ -1499,18 +1578,19 @@ export function mountPlan(viewEl) {
       snapshotBefore();
       replaceShape(s, bevelCorner(s, st.selVertex.index, d));
       st.selVertex = { shapeId: s.id, index: st.selVertex.index }; // first chamfer point keeps the index
-      st.notice = eff < d ? `Bevel clamped to ${Math.round(eff * 100) / 100} ft (half the shorter adjacent edge).` : `Corner beveled at ${eff} ft.`;
+      showNotice(eff < d ? `Bevel clamped to ${Math.round(eff * 100) / 100} ft (half the shorter adjacent edge).` : `Corner beveled at ${eff} ft.`);
       persist(); render();
     };
     const delVtxBtn = st.el.querySelector("#ctx-del-vertex");
     if (delVtxBtn) delVtxBtn.onclick = () => {
       const s = p.shapes.find((x) => x.id === st.selVertex?.shapeId);
       if (!s || !st.selVertex) return;
-      if (shapePoints(s).length <= 3) { st.notice = "A shape needs at least 3 corners."; render(); return; }
+      if (shapePoints(s).length <= 3) { showNotice("A shape needs at least 3 corners."); render(); return; }
       snapshotBefore();
       replaceShape(s, deleteVertex(s, st.selVertex.index));
       st.selVertex = null;
-      st.notice = "Vertex deleted.";
+      onSelectionChange(); // the corner is gone — back to the slim bar
+      showNotice("Vertex deleted.");
       persist(); render();
     };
     const extrudeBtn = st.el.querySelector("#ctx-extrude");
@@ -1523,7 +1603,7 @@ export function mountPlan(viewEl) {
       if (!Number.isFinite(d) || d === 0) return;
       snapshotBefore();
       replaceShape(s, extrudeEdge(s, st.selEdge.index, snapFt(d)));
-      st.notice = `Edge extended ${snapFt(d)} ft. The new outline edges have their own dimensions now.`;
+      showNotice(`Edge extended ${snapFt(d)} ft. The new outline edges have their own dimensions now.`);
       persist(); render();
     };
     const sliceBtn = st.el.querySelector("#ctx-slice");
@@ -1540,10 +1620,11 @@ export function mountPlan(viewEl) {
       replaceShape(s, sliceEdge(s, st.selEdge.index, d));
       st.selEdge = null;
       st.selVertex = { shapeId: s.id, index: newIdx };
-      st.notice = "Edge sliced — drag the new vertex to shape an L or a notch.";
+      onSelectionChange(); // selection moved to the new corner — slim bar
+      showNotice("Edge sliced — drag the new vertex to shape an L or a notch.");
       persist(); render();
     };
-    // Context-bar inline face-length field (replaces the old prompt flow):
+    // Face editor's inline length field (replaces the old prompt flow):
     // Apply — or Enter in the field — commits one undo step.
     const ctxApply = st.el.querySelector("#ctx-face-apply");
     if (ctxApply) ctxApply.onclick = () => {
@@ -1555,9 +1636,9 @@ export function mountPlan(viewEl) {
     if (ctxLen) ctxLen.addEventListener("keydown", (e) => {
       if (e.key === "Enter") { e.preventDefault(); if (st.selEdge) applyFaceLength(st.selEdge.shapeId, st.selEdge.index, ctxLen.value); }
     });
-    // Back from a face/corner state to the shape level of the panel.
-    const backBtn = st.el.querySelector("#ctx-back");
-    if (backBtn) backBtn.onclick = () => { st.selEdge = null; st.selVertex = null; st.editFace = null; refreshSelectionUi(); };
+    // Close the editor card: back to the slim bar, selection kept.
+    const editorCloseBtn = st.el.querySelector("#ctx-close-editor");
+    if (editorCloseBtn) editorCloseBtn.onclick = () => { st.editorOpen = false; st.editFace = null; refreshPanel(); };
     // Polygon drawing controls live in the panel's drawing state.
     const closeBtn = st.el.querySelector("#plan-close-poly");
     if (closeBtn) closeBtn.onclick = () => finishPolygon();
@@ -1568,7 +1649,7 @@ export function mountPlan(viewEl) {
   function bindFloor() {
     const p = plan();
     st.el.querySelectorAll("[data-tool]").forEach((b) => {
-      b.onclick = () => { st.tool = b.dataset.tool; if (st.tool !== "polygon") st.polyDraft = []; render(); };
+      b.onclick = () => { st.tool = b.dataset.tool; if (st.tool !== "polygon") st.polyDraft = []; st.editorOpen = false; render(); };
     });
     st.el.querySelector("#plan-zoom-in").onclick = () => { st.view.widthFt = Math.max(10, st.view.widthFt * 0.8); render(); };
     st.el.querySelector("#plan-zoom-out").onclick = () => { st.view.widthFt = Math.min(200, st.view.widthFt * 1.25); render(); };
@@ -1580,9 +1661,8 @@ export function mountPlan(viewEl) {
       st.view = { cx: (Math.max(...xs) + Math.min(...xs)) / 2, cy: (Math.max(...ys) + Math.min(...ys)) / 2, widthFt: Math.min(200, Math.max(15, w * 1.25, h * 1.6)) };
       render();
     };
-    bindSelPanel();
+    bindDock();
     bindOverlays();
-    bindContext();
 
     const svg = svgEl();
     if (!svg) return;
@@ -1633,20 +1713,22 @@ export function mountPlan(viewEl) {
       const w = toWorld(evt);
       const dimEl = evt.target.closest?.("[data-dim]");
       if (dimEl && st.tool === "select") {
-        // Tapping a dimension label selects that face and opens its inline
-        // length editor in the panel — no prompt, and NO focus: focusing the
-        // panel input here made the browser scroll it into view and pop the
-        // keyboard, so a plain tap visibly jumped the whole screen. A
-        // selection change is highlight + panel swap ONLY (light refresh —
+        // Tapping a dimension label selects that face — and that is ALL:
+        // the slim face bar appears, the editor does NOT open, nothing is
+        // focused. (Focusing the panel input here used to make the
+        // browser scroll it into view and pop the keyboard, so a plain
+        // tap visibly jumped the whole screen; auto-opening the full
+        // editor card was the popup wall Joshua called overwhelming.)
+        // A selection change is highlight + bar swap ONLY (light refresh —
         // the canvas element, its size, and the view are untouched); the
-        // user taps the length field themselves when they want to type.
+        // user taps [Edit] in the bar when they want the length field.
         const [sid, ei] = dimEl.dataset.dim.split(":");
         const shape = p.shapes.find((s) => s.id === sid);
         if (!shape) return;
         st.selectedId = sid;
         st.selEdge = { shapeId: sid, index: Number(ei) };
         st.selVertex = null;
-        st.editFace = { shapeId: sid, index: Number(ei) };
+        onSelectionChange();
         refreshSelectionUi();
         return;
       }
@@ -1667,10 +1749,11 @@ export function mountPlan(viewEl) {
           st.selectedId = best.s.id;
           st.selEdge = null;
           st.selVertex = { shapeId: best.s.id, index: best.e.index + 1 };
-          st.notice = "Vertex added — drag it to shape an L or a notch, or Bevel it.";
+          onSelectionChange();
+          showNotice("Vertex added — drag it to shape an L or a notch, or Bevel it.");
           persist(); render();
         } else {
-          st.notice = "Slice: tap right on an edge to add a vertex there.";
+          showNotice("Slice: tap right on an edge to add a vertex there.");
           render();
         }
         return;
@@ -1703,6 +1786,7 @@ export function mountPlan(viewEl) {
             st.selEdge = null;
             st.drag = { kind: "vertex", shapeId: sid, index: nearHit.index, before: cloneShapes(p.shapes) };
             svg.setPointerCapture(evt.pointerId);
+            onSelectionChange();
             refreshSelectionUi();
             return;
           }
@@ -1741,6 +1825,7 @@ export function mountPlan(viewEl) {
           st.selEdge = null;
           st.drag = { kind: "vertex", shapeId: sid, index: Number(vi), before: cloneShapes(p.shapes) };
           svg.setPointerCapture(evt.pointerId);
+          onSelectionChange();
           refreshSelectionUi();
         }
         return;
@@ -1759,6 +1844,7 @@ export function mountPlan(viewEl) {
           const poly = rectToPolygon(s);
           st.drag = { kind: "extrude", shapeId: sid, index: Number(ei), orig: poly, normal: edgeOutwardNormal(poly.points, Number(ei)), a: poly.points[Number(ei)], moved: false, before: cloneShapes(p.shapes) };
           svg.setPointerCapture(evt.pointerId);
+          onSelectionChange();
           refreshSelectionUi();
         }
         return;
@@ -1807,11 +1893,13 @@ export function mountPlan(viewEl) {
         svg.setPointerCapture(evt.pointerId);
         // Light refresh only: a full render() here would rebuild innerHTML,
         // destroy the SVG holding the pointer capture, and kill the drag.
+        onSelectionChange();
         refreshSelectionUi();
       } else {
         st.selectedId = null; st.selEdge = null; st.selVertex = null;
         st.drag = { kind: "pan", start: w, origView: { ...st.view } };
         svg.setPointerCapture(evt.pointerId);
+        onSelectionChange();
         refreshSelectionUi();
       }
     });
@@ -1914,6 +2002,7 @@ export function mountPlan(viewEl) {
           p.shapes.push(shape);
           st.selectedId = shape.id; // new shapes are auto-selected on creation
           st.tool = "select"; // back to Select so the next tap selects, not draws again
+          onSelectionChange(); // auto-select shows the slim bar, not the editor
           persist();
         }
       }
@@ -1925,19 +2014,20 @@ export function mountPlan(viewEl) {
       }
       if (d.kind === "bevelpin") {
         // Land the selection on what the drag produced: a created chamfer
-        // selects its face (so its measurement is right there); a drag
-        // back to sharp keeps the corner selected.
+        // selects its face (the slim face bar shows its length; the full
+        // Measurements list is one [Edit] tap away); a drag back to
+        // sharp keeps the corner selected.
         const changed = d.before && JSON.stringify(d.before) !== JSON.stringify(p.shapes);
+        onSelectionChange();
         st.selectedId = d.shapeId;
         if (d.d > 0) {
           st.selEdge = { shapeId: d.shapeId, index: d.vertexIndex };
           st.selVertex = null;
-          st.editFace = null;
-          st.notice = `Corner beveled at ${formatFtIn(d.d)} — the chamfer face is selected, its length is in Measurements.`;
+          showNotice(`Corner beveled at ${formatFtIn(d.d)} — the chamfer face is selected.`);
         } else {
           st.selVertex = { shapeId: d.shapeId, index: d.vertexIndex };
           st.selEdge = null;
-          if (changed) st.notice = "Sharp corner restored.";
+          if (changed) showNotice("Sharp corner restored.");
         }
       }
       render();
@@ -1993,6 +2083,7 @@ export function mountPlan(viewEl) {
     st.selectedId = shape.id; // auto-selected on creation
     st.tool = "select";
     st.polyDraft = [];
+    onSelectionChange(); // auto-select shows the slim bar, not the editor
     persist(); render();
   }
 
