@@ -843,9 +843,9 @@ export function mountPlan(viewEl) {
   const fmtStat = (v) => (Math.round(v * 10) / 10).toLocaleString("en-US");
 
   /**
-   * The one slim stats strip under the header. Floor mode: plan totals on
-   * a single line. Pitch mode: the pitched-area payoff line takes its
-   * place when a saved pitch + plan area make it available.
+   * The stats line. Floor mode: plan totals on a single line, shown as a
+   * small floating chip on the canvas (see statsHtml). Pitch mode: the
+   * pitched-area payoff line, shown at the top of the pitch column.
    */
   function statsInner() {
     const p = plan(); if (!p) return "";
@@ -861,8 +861,11 @@ export function mountPlan(viewEl) {
     return `Area <strong>${fmtStat(area)} sq ft</strong> · Perimeter <strong>${fmtStat(totalPerimeter(p.shapes))} ft</strong> · <strong>${p.shapes.length}</strong> shape${p.shapes.length === 1 ? "" : "s"}`;
   }
 
+  /** Floor mode only: the stats line as a floating chip on the canvas.
+   *  Absolutely positioned inside the stage — it takes no layout space,
+   *  so the canvas never resizes when the numbers change. */
   function statsHtml() {
-    return `<div class="plan-stats" id="plan-stats">${statsInner()}</div>`;
+    return `<div class="plan-stats plan-stats-chip" id="plan-stats">${statsInner()}</div>`;
   }
 
   /** Header row: [ Plan | Pitch ] segmented control + the Plans button. */
@@ -897,12 +900,14 @@ export function mountPlan(viewEl) {
   }
 
   /**
-   * THE context panel — the single panel under the tool row. Its content
-   * swaps by state: polygon drawing / corner selected / face selected /
-   * shape selected / nothing selected (one-line hint). Face-length editing
-   * lives ONLY here (Measurements rows + the face state). Delete shape is
-   * NOT here — it is a floating overlay ON the canvas (see render()), so it
-   * stays visible in every selection state without scrolling this panel.
+   * THE context card — a floating card in the stage's bottom dock (see
+   * render()). Its content swaps by state: polygon drawing / corner
+   * selected / face selected / shape selected / nothing selected. With
+   * nothing selected and no polygon being drawn it collapses to a slim
+   * one-line hint pill. Face-length editing lives ONLY here (Measurements
+   * rows + the face state). Delete shape is NOT here — it floats in the
+   * dock between this card and the tool pill (see render()), so it stays
+   * visible in every selection state without scrolling this card.
    */
   function panelHtml() {
     const p = plan();
@@ -946,7 +951,8 @@ export function mountPlan(viewEl) {
     } else {
       inner += `<p class="muted plan-hint">Draw a shape, or tap one to select it · 2 fingers zoom/pan</p>`;
     }
-    return `<div class="plan-panel" id="plan-panel">${inner}</div>`;
+    const collapsed = !st.polyDraft.length && !vtxShape && !edgeShape && !sel;
+    return `<div class="plan-panel${collapsed ? " collapsed" : ""}" id="plan-panel">${inner}</div>`;
   }
 
   function pitchHtml() {
@@ -954,6 +960,7 @@ export function mountPlan(viewEl) {
     const r = pitchReadout(st.angleDeg);
     return `
     <div class="plan-pitch">
+      <p class="plan-payoff">${statsInner()}</p>
       <div class="plan-big">
         <div class="plan-big-x">${r.x12}<span>/12</span></div>
         <div class="plan-big-sub">${r.deg.toFixed(1)}° · slope factor ${r.slopeFactor.toFixed(3)}</div>
@@ -983,7 +990,6 @@ export function mountPlan(viewEl) {
         <div class="plan-wrap">
           ${headerHtml()}
           ${sheetHtml()}
-          ${statsHtml()}
           <div class="plan-pitch-scroll">
           ${pitchHtml()}
           </div>
@@ -997,7 +1003,6 @@ export function mountPlan(viewEl) {
     <div class="plan-wrap">
       ${headerHtml()}
       ${sheetHtml()}
-      ${statsHtml()}
       <div class="plan-stage">
         <svg id="plan-svg" viewBox="${vb.x} ${vb.y} ${vb.w} ${vb.h}" preserveAspectRatio="xMidYMid meet" role="application" aria-label="Floor plan canvas">
           ${gridSvg(vb)}
@@ -1013,17 +1018,20 @@ export function mountPlan(viewEl) {
           <button type="button" id="plan-zoom-out" aria-label="Zoom out">－</button>
           <button type="button" id="plan-fit">Fit</button>
         </div>
-        <div class="plan-overlay plan-overlay-delete" id="plan-del-overlay" ${anyShapeSelected() ? "" : "hidden"}>
-          <button type="button" id="plan-del-shape">Delete shape</button>
+        ${statsHtml()}
+        <div class="plan-dock">
+          ${panelHtml()}
+          <div class="plan-del" id="plan-del-overlay" ${anyShapeSelected() ? "" : "hidden"}>
+            <button type="button" id="plan-del-shape">Delete shape</button>
+          </div>
+          <div class="plan-tool-pill" role="group" aria-label="Drawing tools">
+            <button type="button" data-tool="select" class="${st.tool === "select" ? "on" : ""}">Select</button>
+            <button type="button" data-tool="rect" class="${st.tool === "rect" ? "on" : ""}">Rectangle</button>
+            <button type="button" data-tool="polygon" class="${st.tool === "polygon" ? "on" : ""}">Polygon</button>
+            <button type="button" data-tool="slice" class="${st.tool === "slice" ? "on" : ""}">Slice</button>
+          </div>
         </div>
       </div>
-      <div class="plan-tools">
-        <button type="button" data-tool="select" class="${st.tool === "select" ? "on" : ""}">Select</button>
-        <button type="button" data-tool="rect" class="${st.tool === "rect" ? "on" : ""}">Rectangle</button>
-        <button type="button" data-tool="polygon" class="${st.tool === "polygon" ? "on" : ""}">Polygon</button>
-        <button type="button" data-tool="slice" class="${st.tool === "slice" ? "on" : ""}">Slice</button>
-      </div>
-      ${panelHtml()}
     </div>`;
     bindFloor();
     bindCommon();
