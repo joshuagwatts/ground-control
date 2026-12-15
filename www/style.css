@@ -3734,6 +3734,12 @@ body.gc-desktop .hs-map-shell .leaflet-control-zoom {
 .plan-overlay button:disabled{opacity:.4}
 .plan-overlay-history{top:.5rem;left:.5rem}
 .plan-overlay-zoom{right:.5rem;top:50%;transform:translateY(-50%);flex-direction:column}
+.plan-overlay[hidden]{display:none}
+/* Delete shape: floating overlay, bottom-left of the canvas — visible in
+   EVERY selection state (shape / face / corner) without scrolling the
+   panel. Pure overlay show/hide: it never affects canvas layout. */
+.plan-overlay-delete{left:.5rem;bottom:.5rem}
+.plan-overlay-delete button{background:rgba(96,22,22,.9);border-color:#a34a4a;color:#ffb9b9;font-weight:650;min-height:3rem;padding:.6rem 1rem;font-size:.98rem}
 .plan-overlay-zoom button{min-width:2.9rem;min-height:2.9rem;font-size:1.1rem;padding:.45rem .5rem}
 /* Tool row: tools only, exactly one row */
 .plan-tools{flex:none;display:flex;gap:.4rem}
@@ -3750,7 +3756,6 @@ body.gc-desktop .hs-map-shell .leaflet-control-zoom {
 .plan-panel .actions button{min-height:3rem;padding:.6rem .9rem}
 .plan-hint{padding:.15rem 0}
 .plan-notice{color:var(--phos);font-size:13px;margin:0 0 .35rem}
-.plan-del-btn{border-color:#8a3b3b;color:#ff9a9a;font-weight:650;min-height:3rem;padding:.6rem .9rem}
 /* Canvas drawing */
 .plan-grid{stroke:rgba(255,255,255,.07);stroke-width:.05}
 .plan-grid.major{stroke:rgba(255,255,255,.16)}

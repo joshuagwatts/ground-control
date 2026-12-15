@@ -674,6 +674,16 @@ export function mountPlan(viewEl) {
   const plan = () => st.store.plans.find((p) => p.id === st.store.currentId) || st.store.plans[0];
   const persist = () => { const p = plan(); if (p) p.updatedAt = Date.now(); saveStore(st.store); };
   const selected = () => (plan()?.shapes || []).find((s) => s.id === st.selectedId) || null;
+  // True whenever a shape is selected at ANY level — the shape itself, one
+  // of its faces, or one of its corners. Drives the canvas Delete overlay,
+  // which must show in all three states.
+  const anyShapeSelected = () => {
+    const shapes = plan()?.shapes || [];
+    if (st.selectedId && shapes.find((s) => s.id === st.selectedId)) return true;
+    if (st.selEdge && shapes.find((s) => s.id === st.selEdge.shapeId)) return true;
+    if (st.selVertex && shapes.find((s) => s.id === st.selVertex.shapeId)) return true;
+    return false;
+  };
 
   // -- undo / redo -------------------------------------------------------------
   // Snapshot the shapes BEFORE each committed edit (one per finished op or
@@ -703,9 +713,13 @@ export function mountPlan(viewEl) {
     afterHistoryRestore();
   }
   function deleteSelectedShape() {
-    const p = plan(); if (!p || !st.selectedId) return;
+    const p = plan(); if (!p) return;
+    // Face/corner selection also counts: delete that shape. selectedId is
+    // normally set alongside selEdge/selVertex, but resolve it either way.
+    const targetId = st.selectedId || st.selEdge?.shapeId || st.selVertex?.shapeId;
+    if (!targetId) return;
     snapshotBefore(); // delete is undoable — no confirm dialog needed
-    p.shapes = p.shapes.filter((s) => s.id !== st.selectedId);
+    p.shapes = p.shapes.filter((s) => s.id !== targetId);
     st.selectedId = null; st.selEdge = null; st.selVertex = null;
     st.notice = "Shape deleted — Undo brings it back.";
     persist(); render();
@@ -885,9 +899,10 @@ export function mountPlan(viewEl) {
   /**
    * THE context panel — the single panel under the tool row. Its content
    * swaps by state: polygon drawing / corner selected / face selected /
-   * shape selected / nothing selected (one-line hint). Delete shape lives
-   * ONLY here; face-length editing lives ONLY here (Measurements rows +
-   * the face state).
+   * shape selected / nothing selected (one-line hint). Face-length editing
+   * lives ONLY here (Measurements rows + the face state). Delete shape is
+   * NOT here — it is a floating overlay ON the canvas (see render()), so it
+   * stays visible in every selection state without scrolling this panel.
    */
   function panelHtml() {
     const p = plan();
@@ -927,10 +942,7 @@ export function mountPlan(viewEl) {
     } else if (sel) {
       inner += `<label class="field"><span>Shape name</span><input id="plan-shape-name" type="text" value="${escHtml(sel.name || "")}"></label>
         <p class="muted">${escHtml(sel.name || "Shape")} · ${sel.type} · ${shapeArea(sel).toFixed(1)} sq ft · ${shapePerimeter(sel).toFixed(1)} ft perimeter. Tap a face below — or an edge or corner on the drawing — to edit the outline.</p>
-        ${facesHtml(sel)}
-        <div class="actions">
-          <button type="button" class="plan-del-btn" data-del-shape>Delete shape</button>
-        </div>`;
+        ${facesHtml(sel)}`;
     } else {
       inner += `<p class="muted plan-hint">Draw a shape, or tap one to select it · 2 fingers zoom/pan</p>`;
     }
@@ -1000,6 +1012,9 @@ export function mountPlan(viewEl) {
           <button type="button" id="plan-zoom-in" aria-label="Zoom in">＋</button>
           <button type="button" id="plan-zoom-out" aria-label="Zoom out">－</button>
           <button type="button" id="plan-fit">Fit</button>
+        </div>
+        <div class="plan-overlay plan-overlay-delete" id="plan-del-overlay" ${anyShapeSelected() ? "" : "hidden"}>
+          <button type="button" id="plan-del-shape">Delete shape</button>
         </div>
       </div>
       <div class="plan-tools">
@@ -1084,20 +1099,27 @@ export function mountPlan(viewEl) {
     bindSelPanel();
   }
 
-  /** Undo / Redo live as canvas overlays now — bind them once per render. */
+  /** Undo / Redo / Delete shape live as canvas overlays — bind once per render. */
   function bindOverlays() {
     const undoBtn = st.el.querySelector("#plan-undo");
     if (undoBtn) undoBtn.onclick = () => doUndo();
     const redoBtn = st.el.querySelector("#plan-redo");
     if (redoBtn) redoBtn.onclick = () => doRedo();
+    const delBtn = st.el.querySelector("#plan-del-shape");
+    if (delBtn) delBtn.onclick = () => deleteSelectedShape();
   }
 
-  /** Refresh just the overlay buttons' disabled state (mid-drag safe). */
+  /** Refresh the overlays' state (mid-drag safe): Undo/Redo disabled state
+   *  and the Delete overlay's visibility. The Delete overlay element is
+   *  always in the floor-mode DOM and is an absolutely-positioned overlay,
+   *  so showing/hiding it never changes the canvas size or the view. */
   function refreshOverlays() {
     const undoBtn = st.el.querySelector("#plan-undo");
     if (undoBtn) undoBtn.disabled = !canUndo(st.history);
     const redoBtn = st.el.querySelector("#plan-redo");
     if (redoBtn) redoBtn.disabled = !canRedo(st.history);
+    const delOverlay = st.el.querySelector("#plan-del-overlay");
+    if (delOverlay) delOverlay.hidden = !anyShapeSelected();
   }
 
   /**
@@ -1182,7 +1204,6 @@ export function mountPlan(viewEl) {
       const s = selected(); if (!s) return;
       if (s.name !== shapeName.value) { snapshotBefore(); s.name = shapeName.value; persist(); render(); }
     };
-    st.el.querySelectorAll("#plan-panel [data-del-shape]").forEach((b) => { b.onclick = () => deleteSelectedShape(); });
     // Measurements panel rows: tap a row to select that face on the canvas,
     // tap its length to open the inline editor, Apply commits one undo step.
     const sel = selected();
@@ -1236,7 +1257,6 @@ export function mountPlan(viewEl) {
 
   function bindContext() {
     const p = plan(); if (!p) return;
-    st.el.querySelectorAll("#plan-panel [data-del-shape]").forEach((b) => { b.onclick = () => deleteSelectedShape(); });
     const bevelBtn = st.el.querySelector("#ctx-bevel");
     if (bevelBtn) bevelBtn.onclick = () => {
       const s = p.shapes.find((x) => x.id === st.selVertex?.shapeId);
