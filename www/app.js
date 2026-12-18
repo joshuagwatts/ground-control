@@ -82,7 +82,7 @@ import {
   applyLoadedMapConfig,
   getFlagKindFilter,
   applyFlagKindFilters,
-} from "./wx.js?v=0.2.376";
+} from "./wx.js?v=0.2.377";
 import { pickImageFiles, fileToDataUrl, identifyImage, MAX_CHAT_PHOTOS, cloudVisionReady } from "./vision.js";
 import { SHOTS, identifyShingles, formatVerdict, buildSharePrompt } from "./shingle.js";
 import { shareToChatGpt } from "./share.js";
@@ -135,7 +135,8 @@ import { pushTeamJson, TEAM_MARKS_PATH, TEAM_DONE_PATH, teamAlphaLink } from "./
 import { parseDoneList, withCity, MAX_DONE, normalizeDoneHouse, mergeDonePack, serializeTeamDonePack } from "./done.js";
 import { parseStreetAddress, isOklahomaLatLon } from "./contacts.js";
 import { searchAssessorByOwner } from "./assessor.js";
-import { mountPlan, unmountPlan } from "./plan.js?v=0.2.376";
+import { mountPlan, unmountPlan } from "./plan.js?v=0.2.377";
+import { mountCallList, unmountCallList } from "./call-list.js?v=0.2.377";
 import { APP_VERSION, CACHE_BUST } from "./version.js";
 import { applyFormFactorClass, bindFormFactorResize, useDesktopChrome } from "./device.js";
 
@@ -3756,6 +3757,7 @@ function render() {
   document.body.classList.toggle("hs-tab", isHailTab());
   $("#tabs").querySelectorAll("[data-tab]").forEach((b) => b.classList.toggle("on", b.dataset.tab === tab || (isHailTab() && b.dataset.tab === "hailscope" && tab === "wx")));
   if (tab !== "plan") unmountPlan();
+  if (tab !== "calls") unmountCallList();
   if (tab === "lens") {
     leaveWx();
     renderLens();
@@ -3765,6 +3767,13 @@ function render() {
     leaveWx();
     if (tab === "jobs") renderJobs();
     else if (tab === "keys") renderKeys();
+    else if (tab === "calls") mountCallList($("#view"), {
+      // House-picking hook: the house currently selected on HailScope lives
+      // in wxState (address + lat/lon), the same state Jobs uses for New Job.
+      getSelectedHouse: () => (wxPinSelected() && wxState.address
+        ? { address: wxState.address, lat: wxState.lat, lon: wxState.lon }
+        : null),
+    });
     else if (tab === "plan") mountPlan($("#view"));
   }
   renderPrivacy();

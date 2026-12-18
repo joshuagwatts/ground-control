@@ -3818,3 +3818,40 @@ body.gc-desktop .hs-map-shell .leaflet-control-zoom {
 .plan-slider-lab{display:flex;flex-direction:column;gap:.35rem;font-size:13px;color:var(--muted)}
 .plan-slider-lab input[type=range]{accent-color:var(--phos);min-height:2.6rem}
 /* === End Plan === */
+
+/* === Call List (v1, v0.2.377): skip trace + call queue === */
+.cl-wrap{display:flex;flex-direction:column;gap:.6rem;max-width:720px;margin:0 auto}
+.cl-wrap h3{margin-bottom:0}
+.cl-msg{color:var(--phos);font-size:14px;margin:0}
+.cl-add{display:flex;gap:.45rem;flex-wrap:wrap}
+.cl-add input[type=text]{flex:1 1 220px;background:var(--inset);border:1px solid var(--line);border-radius:999px;color:var(--text);padding:.6rem .95rem;font:inherit;min-height:2.9rem}
+.cl-add button{min-height:2.9rem;white-space:nowrap}
+.cl-actions{display:flex;gap:.45rem;flex-wrap:wrap}
+.cl-actions button,.cl-import-btn{min-height:2.9rem;padding:.6rem .95rem;border-radius:999px;background:var(--inset);color:var(--text);font-weight:600;display:inline-flex;align-items:center;cursor:pointer}
+.cl-actions button.primary{background:var(--trim);color:#1c1400;border-color:var(--trim)}
+.cl-filters{display:flex;gap:.35rem;flex-wrap:wrap}
+.cl-filters button{min-height:2.6rem;padding:.45rem .85rem;font-size:.93rem}
+.cl-list{display:flex;flex-direction:column;gap:.5rem}
+.cl-row{display:flex;gap:.6rem;align-items:flex-start;background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:.7rem .75rem}
+.cl-row-main{flex:1;min-width:0}
+.cl-row-main p{margin:.15rem 0}
+.cl-check{padding-top:.15rem}
+.cl-check input{width:1.3rem;height:1.3rem;accent-color:var(--phos)}
+.cl-del{background:transparent;border-color:transparent;color:var(--muted);min-height:2.4rem;padding:.3rem .6rem;flex:none}
+.cl-phones{font-size:.95rem}
+.cl-badges{display:flex;gap:.35rem;flex-wrap:wrap}
+.cl-badge{font-size:11px;letter-spacing:.04em;border:1px solid var(--line);border-radius:999px;padding:.12rem .55rem;color:var(--muted)}
+.cl-badge-ok{color:var(--phos);border-color:var(--phos)}
+.cl-badge-bad{color:#ffb9b9;border-color:#a34a4a}
+.cl-calling{border:1px solid var(--phos);background:var(--panel);border-radius:var(--radius);padding:.85rem .9rem;display:flex;flex-direction:column;gap:.5rem}
+.cl-calling h3{margin:0}
+.cl-calling-kicker{margin:0;font-size:12px;letter-spacing:.08em;color:var(--muted);text-transform:uppercase}
+.cl-bigphone{font-size:1.5rem;font-weight:700;margin:.1rem 0}
+.cl-callphones{display:flex;gap:.45rem;flex-wrap:wrap}
+.cl-callbtn{background:var(--trim);color:#1c1400;border-radius:999px;padding:.65rem 1rem;font-weight:700;text-decoration:none}
+.cl-calling input[type=text]{background:var(--inset);border:1px solid var(--line);border-radius:999px;color:var(--text);padding:.6rem .95rem;font:inherit;min-height:2.9rem}
+.cl-dispo{display:grid;grid-template-columns:1fr 1fr;gap:.45rem}
+.cl-dispo button{min-height:3rem}
+.cl-callactions{display:flex;gap:.45rem}
+.cl-callactions button{flex:1;min-height:2.8rem}
+/* === End Call List === */
