@@ -3842,6 +3842,24 @@ body.gc-desktop .hs-map-shell .leaflet-control-zoom {
 .cl-badges{display:flex;gap:.35rem;flex-wrap:wrap}
 .cl-badge{font-size:11px;letter-spacing:.04em;border:1px solid var(--line);border-radius:999px;padding:.12rem .55rem;color:var(--muted)}
 .cl-badge-ok{color:var(--phos);border-color:var(--phos)}
+.cl-badge-warn{color:var(--warn);border-color:var(--warn)}
+.cl-actions select{background:var(--inset);color:var(--text);border:1px solid var(--line);border-radius:999px;padding:.6rem .8rem;font:inherit;font-weight:600;min-height:2.9rem}
+.cl-addedby{display:flex;align-items:center;gap:.4rem;font-size:.9rem;color:var(--muted)}
+.cl-history-btn{background:transparent;border-color:transparent;color:var(--muted);min-height:2.2rem;padding:.25rem .5rem;font-size:.88rem}
+.cl-history{border-top:1px dashed var(--line);padding-top:.35rem}
+.cl-history p{margin:.12rem 0;font-size:.88rem}
+/* === Identity (device profiles v1) === */
+.id-picker{display:flex;flex-direction:column;gap:.45rem;background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:.7rem .75rem;margin-bottom:.6rem}
+.id-picker-compact{margin-bottom:0}
+.id-picker-label{margin:0;font-size:.93rem}
+.id-roster{display:flex;gap:.4rem;flex-wrap:wrap}
+.id-chip{display:inline-flex;align-items:center;gap:.45rem;min-height:2.7rem}
+.id-chip.on{border-color:var(--trim);color:#1c1400;background:var(--trim)}
+.id-avatar{display:inline-flex;align-items:center;justify-content:center;width:1.55rem;height:1.55rem;border-radius:50%;color:#101012;font-size:.72rem;font-weight:800;flex:none}
+.id-add{display:flex;gap:.4rem;flex-wrap:wrap}
+.id-add input[type=text]{flex:1 1 160px;background:var(--inset);border:1px solid var(--line);border-radius:999px;color:var(--text);padding:.55rem .9rem;font:inherit;min-height:2.7rem}
+.id-add select{background:var(--inset);color:var(--text);border:1px solid var(--line);border-radius:999px;padding:.5rem .7rem;font:inherit;min-height:2.7rem}
+.id-note{margin:0;font-size:.82rem}
 .cl-badge-bad{color:#ffb9b9;border-color:#a34a4a}
 .cl-calling{border:1px solid var(--phos);background:var(--panel);border-radius:var(--radius);padding:.85rem .9rem;display:flex;flex-direction:column;gap:.5rem}
 .cl-calling h3{margin:0}

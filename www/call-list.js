@@ -12,6 +12,10 @@
  *
  * Provider-agnostic on purpose: no provider is signed up for, no money is
  * spent, and nothing dials from here — calling is a tel: link the user taps.
+ * One FORMAT preset sits on top of the generic CSV: DirectSkip (Joshua's
+ * tracer pick, 2026-12-17) — its exact upload headers on export, and its
+ * wide return file (~266 cols, Input Property * rejoin key, Phone1-7 +
+ * PhoneN Type, ResultCode) on import. Still just files in/out, no API.
  *
  * Pure helpers are exported at the top and have NO DOM dependency so
  * tests/call-list.test.mjs can import this file in Node. All DOM / storage
@@ -19,7 +23,8 @@
  */
 
 import { parseStreetAddress, formatPhone, phoneDigits } from "./contacts.js";
-import { lookupAssessorParcel } from "./assessor.js";
+import { lookupAssessorParcel, formatOwnerName } from "./assessor.js";
+import { loadIdentityStore, currentProfile, stampOf, mountIdentityPicker, profileById } from "./identity.js";
 import { geocodeCandidates } from "./geocode.js";
 
 // ---------------------------------------------------------------------------
@@ -72,6 +77,28 @@ export function addressKey(address) {
   return [house, street, zip || city].filter(Boolean).join("|");
 }
 
+/** Title-case a name ONLY when it is ALL CAPS ("JOHN SMITH" -> "John Smith"). */
+export function titleCaseCaps(name) {
+  const s = String(name || "").replace(/\s+/g, " ").trim();
+  if (!s || s !== s.toUpperCase() || !/[A-Z]/.test(s)) return s;
+  return formatOwnerName(s);
+}
+
+/**
+ * DirectSkip name split: a person splits first/last; an entity (LLC, trust,
+ * corp, public) goes ENTIRELY in Last Name (their company field), no first.
+ */
+export function directSkipNameSplit(name, ownerKind = "") {
+  const raw = String(name || "").replace(/\s+/g, " ").trim();
+  if (!raw) return { firstName: "", lastName: "" };
+  const isEntity = (ownerKind && ownerKind !== "person") || /\b(LLC|INC|CORP|TRUST|TRS|LP|LLP|COMPANY|HOLDINGS)\b/i.test(raw);
+  if (isEntity) return { firstName: "", lastName: raw }; // company as-is, entirely in Last Name
+  const s = titleCaseCaps(raw);
+  const bits = s.split(" ");
+  if (bits.length === 1) return { firstName: bits[0], lastName: "" };
+  return { firstName: bits[0], lastName: bits.slice(1).join(" ") };
+}
+
 /** Split a person owner name into first / last; entities keep blanks. */
 export function splitOwnerName(name, ownerKind = "") {
   const s = String(name || "").replace(/\s+/g, " ").trim();
@@ -93,6 +120,41 @@ function parseMailing(mailing) {
     mailingState: p.state ? p.state.toUpperCase() : "",
     mailingZip: p.zip || "",
   };
+}
+
+/** Attribution stamp {id,name} or null. */
+export function normalizeStamp(stamp) {
+  if (!stamp || typeof stamp !== "object") return null;
+  const name = String(stamp.name || "").trim();
+  if (!name) return null;
+  return { id: String(stamp.id || ""), name };
+}
+
+export function isoAt(at) {
+  if (typeof at === "string" && at) return at;
+  const n = Number(at);
+  return new Date(Number.isFinite(n) && n > 0 ? n : Date.now()).toISOString();
+}
+
+/** One history event: { type, by, at (ISO), disposition?, note?, detail? } */
+export function historyEvent(type, by = null, at = Date.now(), extra = {}) {
+  return {
+    type: String(type || "note"),
+    by: normalizeStamp(by),
+    at: isoAt(at),
+    ...(extra.disposition ? { disposition: String(extra.disposition) } : {}),
+    ...(extra.note ? { note: String(extra.note) } : {}),
+    ...(extra.detail ? { detail: String(extra.detail) } : {}),
+  };
+}
+
+export function normalizeHistory(events) {
+  if (!Array.isArray(events)) return [];
+  return events
+    .map((e) => (e && typeof e === "object"
+      ? historyEvent(e.type, e.by, e.at, { disposition: e.disposition, note: e.note, detail: e.detail })
+      : null))
+    .filter(Boolean);
 }
 
 /** Normalize any partial input into a full call-list row. */
@@ -142,6 +204,17 @@ export function normalizeCallRow(input = {}) {
     emails,
     dnc: Boolean(input.dnc),
     litigator: Boolean(input.litigator),
+    resultCode: String(input.resultCode || "").trim().toUpperCase(),
+    lowConfidence: Boolean(input.lowConfidence),
+    traceNoMatch: Boolean(input.traceNoMatch),
+    hasRelatives: Boolean(input.hasRelatives),
+    addedBy: normalizeStamp(input.addedBy),
+    addedAt: input.addedAt ? isoAt(input.addedAt) : isoAt(Number(input.createdAt) || Date.now()),
+    tracedBy: normalizeStamp(input.tracedBy),
+    tracedAt: input.tracedAt ? isoAt(input.tracedAt) : "",
+    lastCalledBy: normalizeStamp(input.lastCalledBy),
+    lastCalledAt: input.lastCalledAt ? isoAt(input.lastCalledAt) : "",
+    history: normalizeHistory(input.history),
     selected: input.selected !== false,
     done: Boolean(input.done),
     log: Array.isArray(input.log) ? input.log.map((l) => ({ at: Number(l?.at) || 0, disposition: String(l?.disposition || ""), note: String(l?.note || "") })).filter((l) => l.disposition) : [],
@@ -169,6 +242,9 @@ export function normalizeCallList(rows) {
 /** Add a row unless its address is already listed. Returns { list, added, row }. */
 export function addRowToList(list, input) {
   const row = normalizeCallRow(input);
+  if (!row.history.length) {
+    row.history = [historyEvent("added", row.addedBy, row.addedAt, { detail: row.source || "" })];
+  }
   const key = addressKey(row.address);
   const dupe = (list || []).find((r) => key && addressKey(r.address) === key);
   if (dupe) return { list: [...(list || [])], added: false, row: dupe };
@@ -193,10 +269,11 @@ export function isReady(row) {
   return Boolean((row?.phones || []).length) && !isSuppressed(row) && !row?.done;
 }
 
-/** Filters: "all" | "not-traced" | "ready" | "done". Public owners excluded unless includePublic. */
-export function filterCallRows(rows, filter = "all", { includePublic = false } = {}) {
+/** Filters: "all" | "not-traced" | "ready" | "done" | "mine" (added by currentId). Public owners excluded unless includePublic. */
+export function filterCallRows(rows, filter = "all", { includePublic = false, currentId = "" } = {}) {
   return (rows || []).filter((r) => {
     if (!includePublic && r.ownerKind === "public") return false;
+    if (filter === "mine") return Boolean(currentId) && r.addedBy?.id === currentId;
     if (filter === "not-traced") return !isTraced(r);
     if (filter === "ready") return isReady(r);
     if (filter === "done") return Boolean(r.done);
@@ -253,6 +330,7 @@ export function parseCsv(text) {
 export const SKIP_TRACE_HEADERS = [
   "FirstName", "LastName", "OwnerName", "PropertyAddress", "PropertyCity",
   "PropertyState", "PropertyZIP", "MailingAddress", "MailingCity", "MailingState", "MailingZIP",
+  "AddedBy", "LastCalledBy",
 ];
 
 export function buildSkipTraceCsv(rows) {
@@ -260,11 +338,30 @@ export function buildSkipTraceCsv(rows) {
     r.firstName || "", r.lastName || "", r.ownerName || "",
     r.street || streetLine(r.address), r.city || "", r.state || "", r.zip || "",
     r.mailingStreet || "", r.mailingCity || "", r.mailingState || "", r.mailingZip || "",
+    r.addedBy?.name || "", r.lastCalledBy?.name || "",
   ]);
   return toCsv(SKIP_TRACE_HEADERS, body);
 }
 
-export const DIALER_HEADERS = ["Name", "Phone", "Address", "City", "State", "ZIP", "Owner", "Notes"];
+export const DIRECTSKIP_HEADERS = [
+  "First Name", "Last Name", "Property Address", "Property City",
+  "Property State", "Property ZIP", "Mailing Address", "Mailing City", "Mailing State", "Mailing ZIP",
+];
+
+/** DirectSkip upload file: their exact mapper headers, entity -> Last Name only. */
+export function buildDirectSkipCsv(rows) {
+  const body = (rows || []).map((r) => {
+    const { firstName, lastName } = directSkipNameSplit(r.ownerName || "", r.ownerKind || "");
+    return [
+      firstName, lastName,
+      r.street || streetLine(r.address), r.city || "", r.state || "", String(r.zip || "").slice(0, 5),
+      r.mailingStreet || "", r.mailingCity || "", r.mailingState || "", String(r.mailingZip || "").slice(0, 5),
+    ];
+  });
+  return toCsv(DIRECTSKIP_HEADERS, body);
+}
+
+export const DIALER_HEADERS = ["Name", "Phone", "Address", "City", "State", "ZIP", "Owner", "Notes", "AddedBy", "LastCalledBy"];
 
 /** One row per phone, Ready rows only, DNC/litigator suppressed. */
 export function buildDialerCsv(rows) {
@@ -272,7 +369,7 @@ export function buildDialerCsv(rows) {
   for (const r of rows || []) {
     if (!isReady(r)) continue;
     for (const ph of r.phones || []) {
-      body.push([r.ownerName || "", ph.number || "", r.street || streetLine(r.address), r.city || "", r.state || "", r.zip || "", r.ownerName || "", r.note || ""]);
+      body.push([r.ownerName || "", ph.number || "", r.street || streetLine(r.address), r.city || "", r.state || "", r.zip || "", r.ownerName || "", r.note || "", r.addedBy?.name || "", r.lastCalledBy?.name || ""]);
     }
   }
   return toCsv(DIALER_HEADERS, body);
@@ -299,6 +396,83 @@ function phoneLabelFor(header, value) {
 }
 
 /**
+ * DirectSkip return file: ~266 columns. The rejoin key is the INPUT property
+ * address + ZIP (they offer no custom ID passthrough) — ZIP+4 truncates to 5.
+ * Only Phone1..Phone7 (+ PhoneN Type), Email1/2, ResultCode and the matched
+ * name are read; Relative* / Person2 / Person3 blocks are ignored except a
+ * hasRelatives note. ResultCode: CI = matched, AB1/AB2 = address-only match
+ * (low confidence — a different person is possible), blank = no match.
+ */
+export function parseDirectSkipCsv(text) {
+  const table = parseCsv(text);
+  if (table.length < 2) return [];
+  const headers = table[0].map(headerKey);
+  const idx = (names) => headers.findIndex((h) => names.includes(h));
+  const iAddr = idx(["inputpropertyaddress"]);
+  if (iAddr < 0) return [];
+  const iCity = idx(["inputpropertycity"]);
+  const iState = idx(["inputpropertystate"]);
+  const iZip = idx(["inputpropertyzip", "inputpropertyzipcode"]);
+  const iCode = idx(["resultcode"]);
+  const iFirst = idx(["matchedfirstname"]);
+  const iLast = idx(["matchedlastname"]);
+  const iDnc = headers.findIndex((h) => h === "dnc" || h.includes("donotcall"));
+  const iLit = headers.findIndex((h) => h.includes("litigator"));
+  const phoneCols = [];
+  for (let n = 1; n <= 7; n++) {
+    const i = headers.findIndex((h) => h === `phone${n}`);
+    if (i >= 0) phoneCols.push({ i, typeI: headers.findIndex((h) => h === `phone${n}type`) });
+  }
+  const emailCols = [1, 2].map((n) => headers.findIndex((h) => h === `email${n}`)).filter((i) => i >= 0);
+  const relCols = headers.map((h, i) => (/^relative/.test(h) ? i : -1)).filter((i) => i >= 0);
+  const out = [];
+  for (const cells of table.slice(1)) {
+    const get = (i) => (i >= 0 ? String(cells[i] || "").trim() : "");
+    const address = get(iAddr);
+    if (!address) continue;
+    const phones = [];
+    const seen = new Set();
+    for (const { i, typeI } of phoneCols) {
+      const v = get(i);
+      if (!v) continue;
+      for (const part of v.split(/[;|]/)) {
+        const digits = phoneDigits(part);
+        if (!digits || seen.has(digits)) continue;
+        seen.add(digits);
+        phones.push({ number: formatPhone(part), label: phoneLabelFor(get(typeI), part) });
+        if (phones.length >= 10) break;
+      }
+      if (phones.length >= 10) break;
+    }
+    const emails = [];
+    for (const i of emailCols) {
+      for (const part of get(i).split(/[;|,\s]+/)) {
+        const e = part.trim().toLowerCase();
+        if (/.+@.+\..+/.test(e) && !emails.includes(e)) emails.push(e);
+      }
+    }
+    const resultCode = get(iCode).toUpperCase();
+    const ownerName = titleCaseCaps([get(iFirst), get(iLast)].filter(Boolean).join(" "));
+    out.push({
+      address,
+      city: get(iCity),
+      state: get(iState).toUpperCase(),
+      zip: get(iZip).slice(0, 5),
+      ownerName,
+      phones,
+      emails: emails.slice(0, 5),
+      dnc: truthy(get(iDnc)),
+      litigator: truthy(get(iLit)),
+      resultCode,
+      lowConfidence: /^AB[12]$/.test(resultCode),
+      traceNoMatch: resultCode === "",
+      hasRelatives: relCols.some((i) => get(i) !== ""),
+    });
+  }
+  return out;
+}
+
+/**
  * Parse a provider's enriched CSV into records:
  * { address, city, state, zip, ownerName, phones:[{number,label}], emails, dnc, litigator }
  * Headers are matched case-insensitively; Phone/Phone1/Mobile/Phone2…,
@@ -307,6 +481,8 @@ function phoneLabelFor(header, value) {
 export function parseEnrichedCsv(text) {
   const table = parseCsv(text);
   if (table.length < 2) return [];
+  // DirectSkip return files carry "Input Property Address" — use the preset.
+  if (table[0].map(headerKey).includes("inputpropertyaddress")) return parseDirectSkipCsv(text);
   const headers = table[0].map(headerKey);
   const rawHeaders = table[0];
   const idx = (names) => headers.findIndex((h) => names.includes(h));
@@ -372,8 +548,9 @@ export function parseEnrichedCsv(text) {
  * Merge enriched records onto list rows matched by normalized property
  * address. Returns { list, matched, unmatched } — inputs are not mutated.
  */
-export function mergeEnriched(list, records) {
-  const out = (list || []).map((r) => ({ ...r, phones: [...(r.phones || [])], emails: [...(r.emails || [])], log: [...(r.log || [])] }));
+export function mergeEnriched(list, records, { by = null, at = Date.now() } = {}) {
+  const stamp = normalizeStamp(by);
+  const out = (list || []).map((r) => ({ ...r, phones: [...(r.phones || [])], emails: [...(r.emails || [])], log: [...(r.log || [])], history: [...(r.history || [])] }));
   const byKey = new Map();
   const byStreet = new Map();
   out.forEach((r, i) => {
@@ -408,6 +585,19 @@ export function mergeEnriched(list, records) {
     row.emails = row.emails.slice(0, 5);
     if (rec.dnc) row.dnc = true;
     if (rec.litigator) row.litigator = true;
+    if ("resultCode" in rec) {
+      row.resultCode = rec.resultCode || "";
+      row.lowConfidence = Boolean(rec.lowConfidence);
+      if (rec.traceNoMatch) row.traceNoMatch = true;
+      else if ((rec.phones || []).length || (rec.emails || []).length) row.traceNoMatch = false;
+    }
+    if (rec.hasRelatives) row.hasRelatives = true;
+    // Attribution: who ran/imported this trace, and when — appended, never overwritten.
+    row.tracedBy = stamp || row.tracedBy || null;
+    row.tracedAt = isoAt(at);
+    row.history = [...row.history, historyEvent("traced", stamp, at, {
+      detail: [rec.resultCode ? `Result ${rec.resultCode}` : "", rec.phones?.length ? `${rec.phones.length} phones` : "", rec.emails?.length ? `${rec.emails.length} emails` : ""].filter(Boolean).join(" · "),
+    })];
     if (rec.ownerName && !row.ownerName) {
       row.ownerName = rec.ownerName;
       const split = splitOwnerName(rec.ownerName, row.ownerKind);
@@ -419,10 +609,14 @@ export function mergeEnriched(list, records) {
   return { list: out, matched, unmatched };
 }
 
-/** Log a disposition on a row (pure — returns a new row). */
-export function applyDisposition(row, disposition, note = "", at = Date.now()) {
+/** Log a disposition on a row (pure — returns a new row). `by` = caller's profile stamp. */
+export function applyDisposition(row, disposition, note = "", at = Date.now(), by = null) {
   const out = normalizeCallRow({ ...row, phones: row?.phones || [], emails: row?.emails || [] });
   out.log = [...out.log, { at, disposition, note: String(note || "") }];
+  const stamp = normalizeStamp(by);
+  out.lastCalledBy = stamp || out.lastCalledBy || null;
+  out.lastCalledAt = isoAt(at);
+  out.history = [...out.history, historyEvent("call", stamp, at, { disposition, note: String(note || "") })];
   if (TERMINAL_DISPOSITIONS.includes(disposition)) out.done = true;
   if (disposition === "Do Not Call") out.dnc = true;
   if (disposition === "Interested") {
@@ -506,12 +700,22 @@ export function mountCallList(viewEl, opts = {}) {
     callingId: null,
     msg: "",
     busy: false,
+    expandedHistory: new Set(),
   };
   mounted = st;
   const getSelectedHouse = typeof opts.getSelectedHouse === "function" ? opts.getSelectedHouse : () => null;
 
   const persist = () => saveRows(st.rows);
-  const visible = () => filterCallRows(st.rows, st.filter, { includePublic: st.includePublic });
+  const me = () => currentProfile(loadIdentityStore());
+  const visible = () => filterCallRows(st.rows, st.filter, { includePublic: st.includePublic, currentId: me()?.id || "" });
+  const fmtDay = (iso) => {
+    const d = new Date(iso || "");
+    return Number.isNaN(d.getTime()) ? "" : d.toLocaleDateString("en-US", { month: "short", day: "numeric" });
+  };
+  const fmtWhen = (iso) => {
+    const d = new Date(iso || "");
+    return Number.isNaN(d.getTime()) ? "" : `${fmtDay(iso)}, ${d.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" })}`;
+  };
   const readyRows = () => st.rows.filter((r) => isReady(r) && (st.includePublic || r.ownerKind !== "public"));
 
   function render() {
@@ -533,13 +737,23 @@ export function mountCallList(viewEl, opts = {}) {
         r.ownerKind && r.ownerKind !== "person" ? `<span class="cl-badge">${escHtml(r.ownerKind)}</span>` : "",
         r.dnc ? `<span class="cl-badge cl-badge-bad">DNC — suppressed</span>` : "",
         r.litigator ? `<span class="cl-badge cl-badge-bad">Litigator — suppressed</span>` : "",
+        r.lowConfidence ? `<span class="cl-badge cl-badge-warn">Low confidence — different person possible${r.resultCode ? ` (${escHtml(r.resultCode)})` : ""}</span>` : "",
+        r.traceNoMatch ? `<span class="cl-badge">Skip trace: no match</span>` : "",
+        r.hasRelatives ? `<span class="cl-badge">Relatives on file</span>` : "",
         r.done ? `<span class="cl-badge">Done</span>` : isReady(r) ? `<span class="cl-badge cl-badge-ok">Ready</span>` : isTraced(r) ? `<span class="cl-badge">Traced</span>` : `<span class="cl-badge">Not traced</span>`,
       ].join("");
       const lastLog = r.log[r.log.length - 1];
+      const addedColor = r.addedBy ? (profileById(loadIdentityStore(), r.addedBy.id)?.color || "#666") : "#666";
+      const addedInitials = r.addedBy ? r.addedBy.name.split(/\s+/).map((w) => w[0]).slice(0, 2).join("").toUpperCase() : "";
+      const historyHtml = st.expandedHistory.has(r.id) ? `<div class="cl-history">${(r.history || []).length ? r.history.map((h) => `<p class="muted">${escHtml(fmtWhen(h.at))} — <strong>${escHtml(h.type)}</strong>${h.by ? ` by ${escHtml(h.by.name)}` : ""}${h.disposition ? `: ${escHtml(h.disposition)}` : ""}${h.detail ? ` · ${escHtml(h.detail)}` : ""}${h.note ? ` — ${escHtml(h.note)}` : ""}</p>`).join("") : `<p class="muted">No history yet.</p>`}</div>` : "";
       return `<article class="cl-row">
         <label class="cl-check"><input type="checkbox" data-cl-sel="${escHtml(r.id)}" ${r.selected ? "checked" : ""}></label>
         <div class="cl-row-main">
           <strong>${escHtml(r.address)}</strong>
+          ${r.addedBy ? `<p class="cl-addedby"><span class="id-avatar" style="background:${escHtml(addedColor)}">${escHtml(addedInitials)}</span> Added by ${escHtml(r.addedBy.name)} · ${escHtml(fmtDay(r.addedAt))}</p>` : ""}
+          ${r.tracedBy ? `<p class="muted">Traced by ${escHtml(r.tracedBy.name)} · ${escHtml(fmtDay(r.tracedAt))}</p>` : ""}
+          ${historyHtml}
+          <p><button type="button" class="cl-history-btn" data-cl-history="${escHtml(r.id)}">History (${(r.history || []).length})</button></p>
           <p class="muted">${escHtml(r.ownerName || "Owner unknown")}${r.mailingStreet ? ` · Mail: ${escHtml([r.mailingStreet, r.mailingCity, r.mailingState, r.mailingZip].filter(Boolean).join(", "))}` : ""}</p>
           ${r.phones.length ? `<p class="cl-phones">${r.phones.map((p) => `${escHtml(p.number)} <span class="muted">(${escHtml(p.label)})</span>`).join(" · ")}</p>` : ""}
           ${r.emails.length ? `<p class="muted">${escHtml(r.emails.join(" · "))}</p>` : ""}
@@ -556,6 +770,7 @@ export function mountCallList(viewEl, opts = {}) {
       const queuePos = ready.findIndex((r) => r.id === calling.id);
       return `<section class="cl-calling">
         <p class="cl-calling-kicker">Calling ${queuePos >= 0 ? queuePos + 1 : "—"} of ${ready.length} ready · Window 8am–9pm local</p>
+        <p class="muted">Calling as: <strong>${escHtml(me()?.name || "— pick a profile above —")}</strong></p>
         <h3>${escHtml(calling.address)}</h3>
         <p class="muted">${escHtml(calling.ownerName || "Owner unknown")}${calling.absentee ? " · Absentee owner" : ""}</p>
         ${best ? `<p class="cl-bigphone">${escHtml(best.number)} <span class="muted">(${escHtml(best.label)})</span></p>
@@ -575,6 +790,7 @@ export function mountCallList(viewEl, opts = {}) {
 
     st.el.innerHTML = `<div class="cl-wrap">
       <h3>Call List</h3>
+      <div id="cl-identity"></div>
       <p class="muted">${st.rows.length} houses · ${ready.length} ready to call · ${untracedSelected.length} selected not traced (est. $${estLow}–$${estHigh} at $0.10–0.15/trace — you pay the provider, not here)</p>
       ${st.msg ? `<p class="cl-msg">${escHtml(st.msg)}</p>` : ""}
       <div class="cl-add">
@@ -584,6 +800,10 @@ export function mountCallList(viewEl, opts = {}) {
       </div>
       ${sel ? `<p class="muted">Selected on HailScope: ${escHtml(sel.address || `${sel.lat}, ${sel.lon}`)}</p>` : `<p class="muted">Tip: tap a house on HailScope, then Add selected house here. Or type any address.</p>`}
       <div class="cl-actions">
+        <select id="cl-export-format" aria-label="Skip trace export format">
+          <option value="generic">Generic CSV</option>
+          <option value="directskip">DirectSkip</option>
+        </select>
         <button type="button" id="cl-export-skip">Export Skip Trace CSV</button>
         <label class="cl-import-btn">Import Enriched CSV<input type="file" id="cl-import" accept=".csv,text/csv" hidden></label>
         <button type="button" id="cl-export-dialer">Export Dialer CSV</button>
@@ -591,7 +811,7 @@ export function mountCallList(viewEl, opts = {}) {
       </div>
       <p class="muted">Calling window 8am–9pm local. DNC + litigator rows are suppressed from the queue and the dialer export.</p>
       <div class="cl-filters">
-        ${filterPill("all", "All")}${filterPill("not-traced", "Not Traced")}${filterPill("ready", "Ready to Call")}${filterPill("done", "Done")}
+        ${filterPill("all", "All")}${filterPill("mine", "Mine")}${filterPill("not-traced", "Not Traced")}${filterPill("ready", "Ready to Call")}${filterPill("done", "Done")}
         <button type="button" id="cl-public-tog" class="${st.includePublic ? "on" : ""}">Public owners ${st.includePublic ? "shown" : "hidden"}</button>
       </div>
       ${callingHtml}
@@ -599,6 +819,14 @@ export function mountCallList(viewEl, opts = {}) {
     </div>`;
 
     // --- bind ---
+    mountIdentityPicker(st.el.querySelector("#cl-identity"), { compact: true, onChange: () => render() });
+    st.el.querySelectorAll("[data-cl-history]").forEach((b) => {
+      b.onclick = () => {
+        const id = b.getAttribute("data-cl-history");
+        if (st.expandedHistory.has(id)) st.expandedHistory.delete(id); else st.expandedHistory.add(id);
+        render();
+      };
+    });
     st.el.querySelectorAll("[data-cl-filter]").forEach((b) => {
       b.onclick = () => { st.filter = b.getAttribute("data-cl-filter"); render(); };
     });
@@ -623,8 +851,14 @@ export function mountCallList(viewEl, opts = {}) {
     st.el.querySelector("#cl-export-skip").onclick = () => {
       const rows = st.rows.filter((r) => r.selected && (st.includePublic || r.ownerKind !== "public"));
       if (!rows.length) { st.msg = "Nothing selected to export."; render(); return; }
-      downloadCsv("skip-trace.csv", buildSkipTraceCsv(rows));
-      st.msg = `Exported ${rows.length} houses for skip tracing. Upload to your provider, then Import Enriched CSV with the result.`;
+      const fmt = st.el.querySelector("#cl-export-format")?.value || "generic";
+      if (fmt === "directskip") {
+        downloadCsv("skip-trace-directskip.csv", buildDirectSkipCsv(rows));
+        st.msg = `Exported ${rows.length} houses in DirectSkip format. Upload it there, then Import Enriched CSV with their return file.`;
+      } else {
+        downloadCsv("skip-trace.csv", buildSkipTraceCsv(rows));
+        st.msg = `Exported ${rows.length} houses for skip tracing (generic). Upload to your provider, then Import Enriched CSV with the result.`;
+      }
       render();
     };
     st.el.querySelector("#cl-export-dialer").onclick = () => {
@@ -641,7 +875,7 @@ export function mountCallList(viewEl, opts = {}) {
       try {
         const text = await file.text();
         const records = parseEnrichedCsv(text);
-        const res = mergeEnriched(st.rows, records);
+        const res = mergeEnriched(st.rows, records, { by: stampOf(me()) });
         st.rows = res.list;
         persist();
         st.msg = `Imported: ${res.matched} houses matched, ${res.unmatched} rows didn't match an address on the list.`;
@@ -652,6 +886,7 @@ export function mountCallList(viewEl, opts = {}) {
     };
     const startBtn = st.el.querySelector("#cl-start");
     if (startBtn) startBtn.onclick = () => {
+      if (!me()) { st.msg = "Pick who you are first (profile at the top) — calls are logged under your name."; render(); return; }
       const first = nextReadyRow(readyRows());
       st.callingId = first?.id || null;
       render();
@@ -659,8 +894,9 @@ export function mountCallList(viewEl, opts = {}) {
     if (calling) {
       st.el.querySelectorAll("[data-cl-dispo]").forEach((b) => {
         b.onclick = () => {
+          if (!me()) { st.msg = "Pick who you are first (profile at the top) — calls are logged under your name."; render(); return; }
           const note = st.el.querySelector("#cl-call-note")?.value || "";
-          const updated = applyDisposition(calling, b.getAttribute("data-cl-dispo"), note);
+          const updated = applyDisposition(calling, b.getAttribute("data-cl-dispo"), note, Date.now(), stampOf(me()));
           st.rows = st.rows.map((r) => (r.id === updated.id ? updated : r));
           persist();
           const next = nextReadyRow(readyRows(), updated.id);
@@ -681,6 +917,7 @@ export function mountCallList(viewEl, opts = {}) {
   }
 
   async function addHouse({ address = "", lat = null, lon = null }) {
+    if (!me()) { st.msg = "Pick who you are first (profile at the top) — houses are stamped with who added them. Viewing is open."; render(); return; }
     const addr = String(address || "").trim();
     if (!addr && !Number.isFinite(Number(lat))) { st.msg = "Type an address first."; render(); return; }
     if (addr && st.rows.some((r) => addressKey(r.address) === addressKey(addr))) {
@@ -711,6 +948,7 @@ export function mountCallList(viewEl, opts = {}) {
         address: fullAddress,
         lat: la,
         lon: lo,
+        addedBy: stampOf(me()),
         ownerName: assessor?.name || "",
         ownerKind: assessor?.owner_kind || "person",
         absentee: Boolean(assessor?.absentee),

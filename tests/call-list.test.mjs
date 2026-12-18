@@ -2,6 +2,10 @@ import {
   CALL_LIST_STORAGE_KEY,
   SKIP_TRACE_HEADERS,
   DIALER_HEADERS,
+  DIRECTSKIP_HEADERS,
+  buildDirectSkipCsv,
+  directSkipNameSplit,
+  titleCaseCaps,
   normalizeCallRow,
   normalizeCallList,
   addRowToList,
@@ -131,5 +135,72 @@ const dncRow = applyDisposition(mSmith, "Do Not Call");
 assert(dncRow.dnc && !isReady(dncRow), "Do Not Call disposition suppresses the row");
 const next = nextReadyRow(merged.list, mDoe.id);
 assert(next && next.id === mSmith.id, "nextReadyRow skips suppressed rows");
+
+// --- DirectSkip export ------------------------------------------------------------
+const dsCsv = buildDirectSkipCsv([
+  normalizeCallRow({ address: "123 Main St, Edmond, OK 73034", ownerName: "JOHN SMITH", mailing: "123 Main St, Edmond, OK 73034" }),
+  normalizeCallRow({ address: "9 Industrial Rd, Oklahoma City, OK 73107", ownerName: "ACME ROOFING LLC", ownerKind: "llc" }),
+]);
+const dsLines = dsCsv.trim().split("\r\n");
+assert(dsLines[0] === "First Name,Last Name,Property Address,Property City,Property State,Property ZIP,Mailing Address,Mailing City,Mailing State,Mailing ZIP", `DirectSkip headers exact: ${dsLines[0]}`);
+assert(dsLines[0] === DIRECTSKIP_HEADERS.join(","), "DirectSkip header constant matches");
+const dsPerson = parseCsv(dsCsv)[1];
+assert(dsPerson[0] === "John" && dsPerson[1] === "Smith", `ALL-CAPS person title-cased + split: ${dsPerson[0]}/${dsPerson[1]}`);
+assert(dsPerson[2] === "123 Main St" && dsPerson[5] === "73034", "DirectSkip property fields");
+const dsEntity = parseCsv(dsCsv)[2];
+assert(dsEntity[0] === "" && dsEntity[1] === "ACME ROOFING LLC", `entity goes entirely in Last Name: "${dsEntity[1]}"`);
+assert(directSkipNameSplit("Smith Family Trust", "trust").lastName === "Smith Family Trust", "trust in Last Name");
+assert(titleCaseCaps("JOHN SMITH") === "John Smith" && titleCaseCaps("John Smith") === "John Smith", "titleCaseCaps only touches ALL CAPS");
+
+// --- DirectSkip import (wide return file, rejoin = Input address + ZIP) --------------
+const dsHeaders = ["Input Property Address", "Input Property City", "Input Property State", "Input Property Zip", "Phone1", "Phone1 Type", "Phone2", "Phone2 Type", "Phone3", "Phone3 Type", "Email1", "Email2", "ResultCode", "Matched First Name", "Matched Last Name", "Relative1 Name", "Person2 Phone1"];
+const dsRow = (vals) => dsHeaders.map((_, i) => vals[i] || "").join(",");
+const dsText = [
+  dsHeaders.join(","),
+  dsRow(["123 Main St", "Edmond", "OK", "73034-1234", "(405) 555-0101", "Mobile", "(405) 555-0102", "Landline", "(405) 555-0103", "VoIP", "john@example.com", "", "CI", "JOHN", "SMITH", "Jane Smith", "(405) 555-7777"]),
+  dsRow(["124 Main St", "Edmond", "OK", "73034", "(405) 555-0201", "Mobile", "", "", "", "", "", "", "AB1", "JANE", "DOE", "", ""]),
+].join("\n");
+const dsRecords = parseEnrichedCsv(dsText);
+assert(dsRecords.length === 2, "DirectSkip dialect detected + parsed");
+assert(dsRecords[0].zip === "73034", "ZIP+4 truncated to 5 for the rejoin key");
+assert(dsRecords[0].phones.length === 3, "Phone1-3 collected");
+assert(dsRecords[0].phones[0].label === "mobile" && dsRecords[0].phones[1].label === "landline", "PhoneN Type drives labels");
+assert(!JSON.stringify(dsRecords).includes("555-7777"), "Person2 phones are ignored in v1");
+assert(dsRecords[0].hasRelatives === true, "relatives noted, not imported");
+assert(dsRecords[0].resultCode === "CI" && dsRecords[0].lowConfidence === false, "CI = matched");
+assert(dsRecords[1].resultCode === "AB1" && dsRecords[1].lowConfidence === true, "AB1 = low confidence");
+
+const dsBase = normalizeCallList([
+  { address: "123 Main St, Edmond, OK 73034" },
+  { address: "124 Main St, Edmond, OK 73034", ownerName: "Jane Doe" },
+]);
+const aliStamp = { id: "ali-1", name: "Ali" };
+const dsMerged = mergeEnriched(dsBase, dsRecords, { by: aliStamp });
+assert(dsMerged.matched === 2 && dsMerged.unmatched === 0, "rejoin by address + ZIP matched both rows");
+const dsSmith = dsMerged.list.find((r) => r.address.startsWith("123"));
+const dsDoe = dsMerged.list.find((r) => r.address.startsWith("124"));
+assert(dsSmith.resultCode === "CI" && dsSmith.ownerName === "John Smith", "matched ALL-CAPS name title-cased onto an ownerless row");
+assert(dsSmith.phones.length === 3 && isReady(dsSmith), "CI row ready with 3 phones");
+assert(dsDoe.resultCode === "AB1" && dsDoe.lowConfidence === true && dsDoe.phones.length === 1, "AB1 phones still imported, flagged low confidence");
+assert(dsSmith.tracedBy?.name === "Ali", "trace import stamped tracedBy");
+assert(dsSmith.history.some((h) => h.type === "traced" && h.by?.name === "Ali"), "traced history event appended");
+
+// --- Attribution: stamps, history, Mine filter -----------------------------------------
+const stamped = addRowToList([], { address: "7 Elm St, Moore, OK 73160", ownerName: "Sam Poe", addedBy: aliStamp });
+assert(stamped.added && stamped.row.addedBy.name === "Ali", "add stamps addedBy");
+assert(/T/.test(stamped.row.addedAt), "addedAt is ISO");
+assert(stamped.row.history.length === 1 && stamped.row.history[0].type === "added" && stamped.row.history[0].by.name === "Ali", "history opens with the added event");
+let called = applyDisposition(stamped.row, "Voicemail", "left msg", 1700000000000, { id: "wes-1", name: "Wesley" });
+assert(called.lastCalledBy.name === "Wesley", "disposition stamps lastCalledBy");
+assert(called.history.length === 2 && called.history[1].type === "call" && called.history[1].by.name === "Wesley" && called.history[1].disposition === "Voicemail", "call event appended to history");
+called = applyDisposition(called, "Interested", "", 1700000002000, aliStamp);
+assert(called.history.length === 3 && called.history[0].type === "added", "history appends, never overwrites");
+const mineRows = [stamped.row, addRowToList([], { address: "8 Elm St, Moore, OK 73160", addedBy: { id: "wes-1", name: "Wesley" } }).row];
+assert(filterCallRows(mineRows, "mine", { currentId: "ali-1" }).length === 1, "Mine filter keeps only the current profile's adds");
+assert(filterCallRows(mineRows, "mine", { currentId: "" }).length === 0, "Mine with no profile picked is empty");
+const skipStamped = buildSkipTraceCsv([called]);
+assert(skipStamped.split("\r\n")[0].endsWith("AddedBy,LastCalledBy") && skipStamped.includes("Ali"), "generic export carries AddedBy/LastCalledBy");
+const dialerStamped = buildDialerCsv([normalizeCallRow({ address: "3 Oak Ave, Norman, OK 73069", ownerName: "Pat Q", phones: ["(405) 555-0601"], addedBy: aliStamp, lastCalledBy: { id: "wes-1", name: "Wesley" } })]);
+assert(dialerStamped.split("\r\n")[0].endsWith("AddedBy,LastCalledBy") && dialerStamped.includes("Wesley"), "dialer export carries attribution columns");
 
 console.log("call-list.test.mjs ok");

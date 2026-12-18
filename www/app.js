@@ -82,7 +82,7 @@ import {
   applyLoadedMapConfig,
   getFlagKindFilter,
   applyFlagKindFilters,
-} from "./wx.js?v=0.2.377";
+} from "./wx.js?v=0.2.378";
 import { pickImageFiles, fileToDataUrl, identifyImage, MAX_CHAT_PHOTOS, cloudVisionReady } from "./vision.js";
 import { SHOTS, identifyShingles, formatVerdict, buildSharePrompt } from "./shingle.js";
 import { shareToChatGpt } from "./share.js";
@@ -135,8 +135,9 @@ import { pushTeamJson, TEAM_MARKS_PATH, TEAM_DONE_PATH, teamAlphaLink } from "./
 import { parseDoneList, withCity, MAX_DONE, normalizeDoneHouse, mergeDonePack, serializeTeamDonePack } from "./done.js";
 import { parseStreetAddress, isOklahomaLatLon } from "./contacts.js";
 import { searchAssessorByOwner } from "./assessor.js";
-import { mountPlan, unmountPlan } from "./plan.js?v=0.2.377";
-import { mountCallList, unmountCallList } from "./call-list.js?v=0.2.377";
+import { mountPlan, unmountPlan } from "./plan.js?v=0.2.378";
+import { mountCallList, unmountCallList } from "./call-list.js?v=0.2.378";
+import { mountIdentityPicker } from "./identity.js?v=0.2.378";
 import { APP_VERSION, CACHE_BUST } from "./version.js";
 import { applyFormFactorClass, bindFormFactorResize, useDesktopChrome } from "./device.js";
 
@@ -3766,7 +3767,13 @@ function render() {
   } else {
     leaveWx();
     if (tab === "jobs") renderJobs();
-    else if (tab === "keys") renderKeys();
+    else if (tab === "keys") {
+      renderKeys();
+      // Identity (device profile) picker — local profiles v1, not a login.
+      const idHost = document.createElement("div");
+      $("#view").prepend(idHost);
+      mountIdentityPicker(idHost, {});
+    }
     else if (tab === "calls") mountCallList($("#view"), {
       // House-picking hook: the house currently selected on HailScope lives
       // in wxState (address + lat/lon), the same state Jobs uses for New Job.
